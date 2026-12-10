@@ -16,6 +16,7 @@
 import { randomBytes } from "node:crypto";
 import { callAiModelResilient, extractJsonObject } from "./ai-model-runtime.js";
 import { readJsonSetting, writeJsonSetting } from "./json-settings.js";
+import { getKbTrainingRepository } from "./kb-training/kb-training-repository.js";
 import { getStore } from "./store.js";
 import { whatsappWebManager } from "./whatsapp-service.js";
 import type { AiModelConfig, Customer, SessionUser, WhatsAppMessage } from "./types.js";
@@ -162,6 +163,28 @@ export function canAccessCustomer(user: SessionUser, customer: Customer): boolea
   return customer.ownerId === user.id;
 }
 
+/**
+ * 消息时间基准。
+ *
+ * 消息的 createdAt 由数据库写入，本机实测 MySQL 的 `UTC_TIMESTAMP()` 比真实时间落后 8 小时
+ * （系统时区 CST，写入值却按 UTC 减了 8 小时）。原先巡检和「等回复的客户」用 `Date.now()` 去减
+ * createdAt，于是「客户 1 分钟前刚发来」被算成「8 小时前」，全部判过期：
+ * 待回复列表永远空、重启后的补漏巡检永不生效。
+ *
+ * 所以新鲜度一律按「相对最新一条消息」的时间差算。只有当整库最新消息都在 24 小时以前
+ * （长期停机或数据很旧）才退回真实时钟，避免系统一启动就把几个月前的老会话当新消息回掉。
+ */
+export function messageClock(msgs: Array<{ createdAt?: string }>): { nowMs: number } {
+  let newest = 0;
+  for (const m of msgs) {
+    const t = Date.parse(m.createdAt || "");
+    if (Number.isFinite(t) && t > newest) newest = t;
+  }
+  const jsNow = Date.now();
+  const usable = newest > 0 && Math.abs(jsNow - newest) <= 24 * 3600 * 1000;
+  return { nowMs: usable ? newest : jsNow };
+}
+
 /* ------------------------------------------------------------------ 通道 */
 
 interface WaBindingLite {
@@ -237,6 +260,102 @@ function matchKnowledge(query: string, limit = 3): KbHit[] {
     .filter((hit) => hit.score > 0)
     .sort((a, b) => b.score - a.score)
     .slice(0, limit);
+}
+
+/**
+ * 训练库检索（只取 published 条目）。
+ *
+ * `matchKnowledge` 搜的是 store.knowledgeAssets，而「LONGTEC 全产品知识库」那 400+ 条训练成果
+ * 存在 kb_training_candidates 里 —— 两张表不是一回事。不接这里，模型永远看不到产品参数，
+ * 只能回客户一句「我没有确认的规格」，等于白训练。
+ *
+ * 按用户启用清单拉取并缓存 5 分钟：一条客户消息不值得为此连打三次库。
+ */
+const KB_FACT_CACHE = new Map<string, { at: number; facts: Array<{ q: string; a: string; tags: string }> }>();
+const KB_FACT_TTL = 5 * 60_000;
+
+async function trainedFacts(user: SessionUser): Promise<Array<{ q: string; a: string; tags: string }>> {
+  const cached = KB_FACT_CACHE.get(user.id);
+  if (cached && Date.now() - cached.at < KB_FACT_TTL) return cached.facts;
+  const repository = getKbTrainingRepository();
+  if (!repository) return cached?.facts || [];
+  const facts: Array<{ q: string; a: string; tags: string }> = [];
+  try {
+    const kbIds = await repository.listEnabledKnowledgeBaseIds(user.id);
+    for (const kbId of kbIds) {
+      const rows = await repository.listPublishedCandidatesByKnowledgeBase(user.teamId, kbId, 500);
+      for (const row of rows) {
+        if (row.kind === "forbidden") continue;
+        if (!row.answer) continue;
+        facts.push({ q: row.question || "", a: row.answer, tags: (row.tags || []).join(" ") });
+      }
+    }
+  } catch (error) {
+    console.warn("[auto-reply] 训练库检索失败:", error instanceof Error ? error.message : error);
+    return cached?.facts || [];
+  }
+  KB_FACT_CACHE.set(user.id, { at: Date.now(), facts });
+  return facts;
+}
+
+/** 英文/中文虚词：不参与打分，否则 "what / is / the / for" 会把所有条目都算命中。 */
+const KB_STOPWORDS = new Set([
+  "the", "and", "for", "you", "your", "with", "what", "this", "that", "does", "did", "have", "has", "are", "was",
+  "were", "can", "could", "would", "should", "how", "when", "where", "which", "why", "who", "our", "their", "its",
+  "not", "but", "all", "any", "from", "about", "into", "than", "then", "there", "here", "they", "them", "will",
+  "shall", "may", "might", "must", "been", "being", "one", "two", "use", "used", "using", "need", "needs", "want",
+  "like", "just", "also", "very", "more", "most", "much", "many", "some", "such", "only", "over", "under", "after",
+  "before", "between", "during", "because", "while", "please", "thanks", "thank", "hello", "dear", "kind", "regards",
+  "是否", "有没有", "可以", "什么", "怎么", "多少", "需要", "我们", "你们", "他们", "这个", "那个", "请问", "一下"
+]);
+
+function pickTrainedFacts(facts: Array<{ q: string; a: string; tags: string }>, text: string, limit: number): KbHit[] {
+  const tokens = Array.from(
+    new Set(
+      text
+        .toLowerCase()
+        .split(/[\s,.;:!?/\\()[\]{}"'，。；：！？、]+/)
+        .filter((w) => w.length >= 2 && !KB_STOPWORDS.has(w))
+    )
+  ).slice(0, 24);
+  if (!tokens.length) return [];
+  // 型号类 token（含数字且带字母，如 im2000 / rf5000 / uni900a3）是强信号，必须压过普通词
+  const isModel = (t: string) => /\d/.test(t) && /[a-z]/.test(t);
+  const scored = facts
+    .map((fact) => {
+      const hay = `${fact.q} ${fact.a} ${fact.tags}`.toLowerCase();
+      let score = 0;
+      let modelHit = 0;
+      for (const token of tokens) {
+        if (!hay.includes(token)) continue;
+        if (isModel(token)) {
+          score += 12;
+          modelHit += 1;
+        } else if (token.length >= 4) score += 3;
+        else score += 1;
+      }
+      return { fact, score, modelHit };
+    })
+    // 至少一个实义命中：纯短词拼出来的分数不算，避免把 "the" 之类的残渣捞进来
+    .filter((row) => row.score >= 3)
+    .sort((a, b) => (b.modelHit - a.modelHit) || (b.score - a.score));
+  const seen = new Set<string>();
+  const hits: KbHit[] = [];
+  for (const { fact, score } of scored) {
+    // 同一型号的问答往往连成一片，按答案去重，免得 5 条事实都在讲同一句
+    const key = fact.a.slice(0, 80);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    hits.push({ title: fact.q || "产品资料", snippet: fact.a.replace(/\s+/g, " ").slice(0, 280), score });
+    if (hits.length >= limit) break;
+  }
+  return hits;
+}
+
+async function matchKnowledgeFor(user: SessionUser, query: string, limit = 5): Promise<KbHit[]> {
+  const assets = matchKnowledge(query, 3);
+  const trained = pickTrainedFacts(await trainedFacts(user), query, limit);
+  return [...trained, ...assets].sort((a, b) => b.score - a.score).slice(0, limit);
 }
 
 /* ------------------------------------------------------------------ 判定 */
@@ -315,9 +434,9 @@ function buildPrompt(input: { customer: Customer; settings: AutoReplySettings; h
     "硬性规则：",
     "1. 用客户上一条消息的语言回复（英语/西语/俄语…原样跟随），不要中英混排；",
     `2. 不超过 ${settings.maxChars} 个字符，口语、可直接发送，不要标题、不要 Markdown、不要堆 emoji；`,
-    "3. 只能讲上面知识库里有的参数、交期、认证；没有依据的数字、价格、折扣、承诺一律不说；",
-    "4. 只要涉及价格/折扣/合同/投诉/索赔/退款，必须把 needsHuman 设为 true；",
-    "5. 答不上来就礼貌确认需求，并问一个最关键的问题，不许编造；",
+    "3. 知识库里命中的量程、精度、响应时间、认证、质保，直接给出具体数值，不要回「我没有确认的规格」；",
+    "4. 知识库确实没覆盖的部分不许编数字或承诺；先问一个最关键的问题（物料/量程/安装位置），并说明可发对应型号规格书；",
+    "5. 只要涉及价格/折扣/合同/投诉/索赔/退款，必须把 needsHuman 设为 true；",
     settings.signature ? `6. 结尾单独一行落款：${settings.signature}` : "6. 不要写额外落款。",
     "",
     '只输出 JSON，不要解释：{"reply":"客户语言正文","language":"en","confidence":0.85,"needsHuman":false,"reasonForHuman":""}'
@@ -484,7 +603,12 @@ export async function evaluateCustomer(user: SessionUser, customerId: string, op
     return null;
   }
 
-  const kb = matchKnowledge(inboundText);
+  const kb = await matchKnowledgeFor(user, inboundText, 5);
+  if (kb.length) {
+    console.log(`[auto-reply] 知识库命中 ${kb.length} 条：${kb.map((k) => k.title.slice(0, 40)).join(" / ")}`);
+  } else {
+    console.log(`[auto-reply] 知识库未命中，客户原文：${inboundText.slice(0, 60)}`);
+  }
   const startedAt = Date.now();
   let draft: DraftResponse | null = null;
   let model = "";
@@ -603,7 +727,10 @@ export async function sweepAutoReply(): Promise<number> {
     const settings = await loadAutoReplySettings(user.id);
     if (!settings.enabled) continue;
     if (!autoReplyIntelligence(user.id).ready) continue;
+    // 消息时间基准见 messageClock：不能用 Date.now() 直接减 createdAt
+    const clock = messageClock(store.whatsappMessages);
     for (const customer of store.customers.filter((c) => canAccessCustomer(user, c))) {
+      // 按「检查过几个会话」计数：转人工/时段外的会话也要算进来，否则这轮会被它们占满
       if (handled >= 5) return handled;
       const msgs = store.whatsappMessages
         .filter((m) => m.customerId === customer.id && String(m.content || "").trim())
@@ -612,11 +739,11 @@ export async function sweepAutoReply(): Promise<number> {
       if (!lastInbound) continue;
       const lastOutbound = [...msgs].reverse().find((m) => m.direction === "outbound");
       if (lastOutbound && Date.parse(lastOutbound.createdAt || "") > Date.parse(lastInbound.createdAt || "")) continue;
-      const ageMs = Date.now() - Date.parse(lastInbound.createdAt || "");
+      const ageMs = clock.nowMs - Date.parse(lastInbound.createdAt || "");
       if (!Number.isFinite(ageMs) || ageMs < settings.delaySeconds * 1000) continue;
       if (ageMs > 6 * 60 * 60 * 1000) continue;
-      const entry = await evaluateCustomer(user, customer.id);
-      if (entry) handled += 1;
+      await evaluateCustomer(user, customer.id);
+      handled += 1;
     }
   }
   return handled;

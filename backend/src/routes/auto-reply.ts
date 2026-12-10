@@ -19,6 +19,7 @@ import {
   evaluateCustomer,
   listAutoReplyEntries,
   loadAutoReplySettings,
+  messageClock,
   saveAutoReplySettings,
   scheduleAutoReply,
   sendAutoReplyDraft
@@ -49,6 +50,8 @@ export function registerAutoReplyRoutes(app: Express) {
     const channel = await autoReplyChannel(user.id);
     const store = getStore();
     const today = new Date().toISOString().slice(0, 10);
+    // 消息时间与系统时间可能有时区偏差，统一用消息时钟判断新鲜度（见 auto-reply-service 的 messageClock）
+    const clock = messageClock(store.whatsappMessages);
 
     // 等回复的会话：客户最后一条是入站、我方之后没发过、且不是刚刚（还没到延迟窗口也算，标出剩余秒数）
     const pending: Array<{
@@ -58,6 +61,8 @@ export function registerAutoReplyRoutes(app: Express) {
       inboundText: string;
       inboundAt: string;
       waitSeconds: number;
+      /** 距今多少秒（服务端按消息时钟算，前端不要再用浏览器时间减 inboundAt） */
+      ageSeconds: number;
     }> = [];
     for (const customer of store.customers) {
       if (!canAccessCustomer(user, customer)) continue;
@@ -68,7 +73,7 @@ export function registerAutoReplyRoutes(app: Express) {
       if (!lastInbound) continue;
       const lastOutbound = [...msgs].reverse().find((m) => m.direction === "outbound");
       if (lastOutbound && Date.parse(lastOutbound.createdAt || "") > Date.parse(lastInbound.createdAt || "")) continue;
-      const ageMs = Date.now() - Date.parse(lastInbound.createdAt || "");
+      const ageMs = clock.nowMs - Date.parse(lastInbound.createdAt || "");
       if (!Number.isFinite(ageMs) || ageMs > 6 * 60 * 60 * 1000) continue;
       pending.push({
         customerId: customer.id,
@@ -76,6 +81,7 @@ export function registerAutoReplyRoutes(app: Express) {
         country: customer.country || "",
         inboundText: String(lastInbound.contentTranslated || lastInbound.content || "").slice(0, 160),
         inboundAt: lastInbound.createdAt || "",
+        ageSeconds: Math.max(0, Math.round(ageMs / 1000)),
         waitSeconds: Math.max(0, Math.round(settings.delaySeconds - ageMs / 1000))
       });
       if (pending.length >= 30) break;
@@ -112,13 +118,32 @@ export function registerAutoReplyRoutes(app: Express) {
   app.post("/api/auto-reply/run", requireAuth, asyncRoute(async (req, res) => {
     const user = req.user!;
     const store = getStore();
+    const clock = messageClock(store.whatsappMessages);
+    // 只挑「客户最后一条是入站、我方之后没回」的会话。
+    // 原来是取前 40 个客户，实测账号有 123 个客户，第 41 个之后的人点了「现在处理一次」也永远轮不到。
+    const targets = store.customers.filter((customer) => {
+      if (!canAccessCustomer(user, customer)) return false;
+      const msgs = store.whatsappMessages
+        .filter((m) => m.customerId === customer.id && String(m.content || "").trim())
+        .sort((a, b) => Date.parse(a.createdAt || "") - Date.parse(b.createdAt || ""));
+      const lastInbound = [...msgs].reverse().find((m) => m.direction === "inbound");
+      if (!lastInbound) return false;
+      const lastOutbound = [...msgs].reverse().find((m) => m.direction === "outbound");
+      if (lastOutbound && Date.parse(lastOutbound.createdAt || "") > Date.parse(lastInbound.createdAt || "")) return false;
+      const ageMs = clock.nowMs - Date.parse(lastInbound.createdAt || "");
+      return Number.isFinite(ageMs) && ageMs <= 6 * 60 * 60 * 1000;
+    });
     const handled: string[] = [];
-    for (const customer of store.customers.filter((c) => canAccessCustomer(user, c)).slice(0, 40)) {
-      if (handled.length >= 5) break;
+    let processed = 0;
+    for (const customer of targets) {
+      // 按「处理过几个会话」计数，不是按「出了几条回复」：转人工/时段的会话也算处理过，
+      // 否则价格问询一多，这一轮就会把该回的技术问题挤掉。
+      if (processed >= 5) break;
+      processed += 1;
       const entry = await evaluateCustomer(user, customer.id);
       if (entry) handled.push(`${entry.customerName}：${entry.status}`);
     }
-    res.json({ ok: true, handled, entries: await listAutoReplyEntries(user.id) });
+    res.json({ ok: true, handled, processed, entries: await listAutoReplyEntries(user.id) });
   }));
 
   /** 对单个客户立刻试一次：draftOnly=true 时只出草稿不发送（默认就是只出草稿，防止误发） */

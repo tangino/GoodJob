@@ -44,6 +44,7 @@ interface Pending {
   inboundText: string;
   inboundAt: string;
   waitSeconds: number;
+  ageSeconds?: number;
 }
 
 interface State {
@@ -67,10 +68,17 @@ const STATUS_TEXT: Record<Entry["status"], string> = {
   failed: "发送失败"
 };
 
-function minutesAgo(iso: string): string {
+// 时间一律用服务端算好的 ageSeconds：消息时间由数据库写入，
+// 与本机浏览器时区存在 8 小时偏差，前端用 Date.now() 减 inboundAt 会显示成「8 小时前」。
+function secondsAgo(seconds: number | undefined, iso: string): string {
+  if (typeof seconds === "number" && Number.isFinite(seconds)) return humanize(seconds);
   const ms = Date.now() - Date.parse(iso || "");
   if (!Number.isFinite(ms) || ms < 0) return "";
-  const min = Math.round(ms / 60000);
+  return humanize(ms / 1000);
+}
+
+function humanize(rawSeconds: number): string {
+  const min = Math.round(rawSeconds / 60);
   if (min < 1) return "刚刚";
   if (min < 60) return `${min} 分钟前`;
   const h = Math.floor(min / 60);
@@ -156,7 +164,7 @@ function renderPending(pending: Pending[]) {
     .map((item) => {
       const wait = item.waitSeconds > 0 ? `再等 ${item.waitSeconds} 秒进入自动回复` : "已到回复窗口";
       return `<li class="ar-item" data-customer="${escapeHtml(item.customerId)}">
-        <div class="ar-item-head"><b>${escapeHtml(item.customerName)}</b><span class="ar-tag">${escapeHtml(item.country || "—")}</span><time>${escapeHtml(minutesAgo(item.inboundAt))}</time></div>
+        <div class="ar-item-head"><b>${escapeHtml(item.customerName)}</b><span class="ar-tag">${escapeHtml(item.country || "—")}</span><time>${escapeHtml(secondsAgo(item.ageSeconds, item.inboundAt))}</time></div>
         <p class="ar-quote"><b>客户：</b>${escapeHtml(item.inboundText || "（附件）")}</p>
         <p class="ar-quote">${escapeHtml(wait)}</p>
         <div class="ar-item-actions">
