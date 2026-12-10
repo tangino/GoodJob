@@ -10,6 +10,11 @@ import {
 } from "../capabilities/crm-capability-hub.js";
 import { generateStyledPdfFile } from "./pdf-exporter.js";
 import {
+  classifyMissionIntent,
+  MissionIntelligenceUnavailableError,
+  type MissionIntent
+} from "./mission-intent.js";
+import {
   abortCliRun,
   detectSmartCliRuntimes,
   getMissionCliHistory,
@@ -909,46 +914,92 @@ function extractDiscountHint(text: string): number | null {
   return null;
 }
 
-async function callApiBotOptional(bot: BotProfile, prompt: string): Promise<string | null> {
-  let baseUrl = bot.apiConfig?.baseUrl || "";
-  let apiKey = bot.apiConfig?.apiKey || "";
-  let model = bot.apiConfig?.model || "gpt-4o-mini";
-  // 若单个 Bot 未单独填 Key，自动复用 GoodJob CRM「AI 引擎配置」中已启用的模型 Key
-  if (!apiKey) {
-    const store = getStore();
-    const activeCfg = (store.aiModelConfigs || []).find((c) => {
-      const rec = c as unknown as Record<string, unknown>;
-      return Boolean(rec.apiKey) && rec.enabled !== false;
-    }) as unknown as Record<string, unknown> | undefined;
-    if (activeCfg?.apiKey) {
-      apiKey = String(activeCfg.apiKey);
-      baseUrl = String(activeCfg.baseUrl || activeCfg.endpoint || "https://api.openai.com/v1");
-      model = String(activeCfg.model || model);
+/**
+ * 让某个 Bot 写一段业务文本（拆解、话术、英文回复草稿），**调不通就停机抛错**。
+ *
+ * 老版本叫 callApiBotOptional：没 Key / 超时 / 报错一律静默 `return null`，
+ * 调用方在 `||` 后面接一段写死的模板文案，于是界面显示「总控官已拆解」，
+ * 实际模型一次都没通（老板实测：16ms、三条不同指令产出完全一样）。
+ * 这版把静默吞错彻底删掉：
+ *   1) 先试 Bot 自己的 apiConfig（填了 Key 才算）；
+ *   2) 再按「AI 模型配置」里启用带 Key 的逐个试（首选 emailDraft 用途的排前面）；
+ *   3) 全部失败 → 抛 MissionIntelligenceUnavailableError，由路由回 503，
+ *      任务不入库、不留「跑完了」的假记录。
+ */
+async function callBotModelOrStop(
+  bot: BotProfile,
+  prompt: string,
+  options: { maxTokens?: number; timeoutMs?: number } = {}
+): Promise<string> {
+  const store = getStore();
+  const temperature = bot.apiConfig?.temperature ?? 0.3;
+  const attempts: Array<{ label: string; baseUrl: string; apiKey: string; model: string }> = [];
+
+  if (bot.apiConfig?.apiKey && bot.apiConfig?.baseUrl) {
+    attempts.push({
+      label: `${bot.name} 自有 Key`,
+      baseUrl: bot.apiConfig.baseUrl,
+      apiKey: bot.apiConfig.apiKey,
+      model: bot.apiConfig.model || "gpt-4o-mini"
+    });
+  }
+  const shared = (store.aiModelConfigs || [])
+    .filter((c) => c.enabled && c.apiKey)
+    .sort((a, b) => Number(b.useEmailDraft) - Number(a.useEmailDraft));
+  for (const cfg of shared) {
+    attempts.push({
+      label: cfg.name || cfg.model,
+      baseUrl: String((cfg as unknown as Record<string, unknown>).baseUrl || "https://api.openai.com/v1"),
+      apiKey: String(cfg.apiKey),
+      model: String(cfg.model || "gpt-4o-mini")
+    });
+  }
+
+  if (!attempts.length) {
+    throw new MissionIntelligenceUnavailableError(
+      "Bot 没有可用的模型通道，已停止执行（不会用模板假装跑完）",
+      "到「AI 模型配置」启用一个带 apiKey 的模型，或给该 Bot 单独填 Key"
+    );
+  }
+
+  const failures: string[] = [];
+  const maxTokens = options.maxTokens ?? 700;
+  const timeoutMs = options.timeoutMs ?? 90_000;
+  for (const attempt of attempts) {
+    try {
+      const base = attempt.baseUrl.replace(/\/+$/, "");
+      const resp = await fetch(`${base}/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${attempt.apiKey}` },
+        body: JSON.stringify({
+          model: attempt.model,
+          temperature,
+          // 不给 max_tokens 时推理模型会一直想下去，直接把请求拖到超时
+          max_tokens: maxTokens,
+          messages: [
+            { role: "system", content: bot.systemPrompt },
+            { role: "user", content: prompt }
+          ]
+        }),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => "");
+        throw new Error(`HTTP ${resp.status} ${body.replace(/\s+/g, " ").slice(0, 160)}`);
+      }
+      const data = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
+      const content = data.choices?.[0]?.message?.content?.trim() || "";
+      if (!content) throw new Error("模型返回空内容");
+      return content;
+    } catch (error) {
+      failures.push(`${attempt.label}：${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  if (!apiKey || !baseUrl) return null;
-  try {
-    const base = baseUrl.replace(/\/+$/, "");
-    const resp = await fetch(`${base}/chat/completions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({
-        model,
-        temperature: bot.apiConfig?.temperature ?? 0.3,
-        messages: [
-          { role: "system", content: bot.systemPrompt },
-          { role: "user", content: prompt }
-        ],
-        max_tokens: 450
-      }),
-      signal: AbortSignal.timeout(12000)
-    });
-    if (!resp.ok) return null;
-    const data = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
-    return data.choices?.[0]?.message?.content?.trim() || null;
-  } catch {
-    return null;
-  }
+
+  throw new MissionIntelligenceUnavailableError(
+    "所有模型通道都调不通，已停止执行（没有用模板文字顶替）",
+    failures.join("\n")
+  );
 }
 
 function bumpBotStat(botId: string, elapsedMs: number, approved?: boolean): void {
@@ -1104,14 +1155,42 @@ export async function runMissionPipeline(params: {
   const complexity: "simple" | "complex" =
     params.goal.length > 18 || /(报价|方案|选型|PI|pdf|标书|对比|谈判|红蓝)/i.test(params.goal) ? "complex" : "simple";
 
-  // 2. 动态意图拆解（总控官真正理解老板的一句话，动态决定拆几步、调哪几个 Bot，拒绝机械套模板！）
+  // 2. 动态意图拆解：先过"智能可用"这道门。
+  //    老板要求——Bot 失去智能能力时必须停下工作，不允许用模板假装跑完。
+  //    所以这里不再"正则兜底继续跑"，模型不可用直接抛错，由路由把任务置为 failed。
   const goalText = params.goal.trim();
-  const wantsPdfOrDoc = /(打印|导出|pdf|pi\b|po\b|形式发票|商业发票|装箱单|报价单|采购单|单证|单据平台|下载|定制(?:模板)?\s*[abc])/i.test(goalText);
-  const wantsCompareOrStats = /(对比|比较|差异|盘点|汇总|统计|报表|排行|分析.*(?:客户|商机|订单|线索)|查一下|查看.*(?:商机|订单|客户|线索))/i.test(goalText) && !/(whatsapp|发给|发送|触达)/i.test(goalText);
-  const wantsKbOnly = /(知识库|说明书|参数|精度|安装|标定|怎么用|原理|卖点)/i.test(goalText) && !/(报价|pi\b|pdf|whatsapp|发给|发送|触达)/i.test(goalText);
-  const wantsLeadOutreach = !wantsPdfOrDoc && !wantsCompareOrStats && /(线索|触达|开发信|获客|拉新|lead)/i.test(goalText);
+  const intelligence = hasUsableAiModel();
+  if (!intelligence.ok) {
+    throw new MissionIntelligenceUnavailableError(
+      `Bot 失去智能能力：${intelligence.reason}，已停止执行`,
+      "到「AI 模型配置」启用一个带 apiKey 的模型后再发起任务"
+    );
+  }
 
-  const isPdfExportGoal = wantsPdfOrDoc;
+  const missionCandidates = (store.aiModelConfigs || [])
+    .filter((c) => c.enabled && c.apiKey)
+    .sort((a, b) => Number(b.useEmailDraft) - Number(a.useEmailDraft));
+
+  let missionIntent: MissionIntent | null = null;
+  let missionIntentModel = "";
+  const intentResult = await classifyMissionIntent({
+    goal: goalText,
+    context: matchedCustomer
+      ? `目标客户：${matchedCustomer.company}（${matchedCustomer.country || "未知国家"}）`
+      : "未锁定具体客户（全局任务）",
+    candidates: missionCandidates
+  });
+  const intent = intentResult.intent;
+  missionIntent = intent;
+  missionIntentModel = intentResult.model;
+
+  // 正则只保留为"低置信补充"：模型判 read-only 类任务时，用它排除明显的写操作误判
+  const wantsPdfOrDoc = /(打印|导出|pdf|pi\b|po\b|形式发票|商业发票|装箱单|报价单|采购单|单证|单据平台|下载|定制(?:模板)?\s*[abc])/i.test(goalText);
+  const wantsCompareOrStats = intent.primaryIntent === "report_or_compare";
+  const wantsKbOnly = intent.primaryIntent === "kb_lookup";
+  const wantsLeadOutreach = intent.primaryIntent === "lead_outreach";
+
+  const isPdfExportGoal = intent.primaryIntent === "doc_export" || (wantsPdfOrDoc && intent.primaryIntent === "ui_action");
   const isReportGoal = wantsCompareOrStats;
   const isLeadOutreachGoal = wantsLeadOutreach;
   const untouchedLeads = isLeadOutreachGoal
@@ -1192,6 +1271,27 @@ export async function runMissionPipeline(params: {
     mission.blackboard.facts.push(`执行归档工作流：《${selectedWorkflow.name}》（模式：${routingMode === "workflow_explicit" ? "人工指定" : "业务完全匹配"}）`);
   } else {
     mission.blackboard.facts.push("路由决策：未指定/未强匹配归档工作流 → 由总控官自主拆解并动态选岗");
+  }
+
+  // 意图分析回显：老板要能看见"它到底读懂了什么"，而不是只看最终结果
+  if (missionIntent) {
+    const intentLabels: Record<string, string> = {
+      kb_lookup: "知识库查询",
+      report_or_compare: "盘点/对比分析",
+      doc_export: "单据导出",
+      lead_outreach: "线索批量触达",
+      quote_reply: "客户询价报价",
+      ui_action: "界面操作"
+    };
+    mission.blackboard.facts.push(
+      `意图识别（${missionIntentModel}）：${intentLabels[missionIntent.primaryIntent] || missionIntent.primaryIntent} ｜ 复述目标：${missionIntent.restatedGoal}`
+    );
+    if (missionIntent.constraints.length) {
+      mission.blackboard.facts.push(`老板约束（${missionIntent.constraints.length} 条）：${missionIntent.constraints.join("；")}`);
+    }
+    if (missionIntent.ambiguity) {
+      mission.blackboard.risks.push(`指令存在歧义，建议确认：${missionIntent.ambiguity}`);
+    }
   }
 
   // =========================================================================
@@ -1442,11 +1542,11 @@ export async function runMissionPipeline(params: {
   // =========================================================================
   if (wantsKbOnly) {
     const t0 = Date.now();
-    const cmdThought =
-      (await callApiBotOptional(
-        commander,
-        `老板指令：「${goalText}」。请用2句简洁中文说明你拆解出的目标和为什么只需要派技术选型主管查知识库，不要废话。`
-      )) || `理解你的诉求：你只需要快速获取「${goalText}」的准确技术答案，不需要算价或发消息。\n动态拆解（仅派 1 个专业岗位，极速直出）：\n1) @${techLead?.name || "技术选型主管"} 检索产品知识库并整理核心要点给你。`;
+    const cmdThought = await callBotModelOrStop(
+      commander,
+      `老板指令：「${goalText}」。请用2句简洁中文说明你拆解出的目标和为什么只需要派技术选型主管查知识库，不要废话。`,
+      { maxTokens: 400, timeoutMs: 60_000 }
+    );
     const cMs = Date.now() - t0 + 14;
     pushChat({ id: commander.id, name: commander.name, tier: "commander" }, "dispatch", `${routingBanner}${cmdThought}`, cMs);
     addParticipant(commander, "外贸总控官", "拆解为轻量知识库查询", cMs);
@@ -1557,9 +1657,10 @@ export async function runMissionPipeline(params: {
     const startFromPipeline = /(从商机|商机那里|先去商机|商机页|商机跳转|商机进)/i.test(interveneText || goalText);
     const startFromCustomer = !startFromPipeline && /(从客户|客户那里|先去客户|客户页|客户跳转)/i.test(interveneText || goalText);
 
-    const llmPlan = await callApiBotOptional(
+    const llmPlan = await callBotModelOrStop(
       commander,
-      `老板指令：「${goalText}」${interveneText ? `\n老板最新插话纠偏（必须优先反思并按此调整路径）：「${interveneText}」` : ""}。已锁定目标客户：${effectiveCustomer.company}，筛选出 ${targetDeals.length} 条商机${targetDeals.length === 1 ? `（唯一商机：${topDealTitle}，金额 USD $${topDealAmt.toLocaleString()}）` : ""}${templateLabel ? `，指定模板：${templateLabel}` : ""}。请用 3 行以内中文直接回应老板的每项要求，如果是纠偏请先认错并说明新路径。`
+      `老板指令：「${goalText}」${interveneText ? `\n老板最新插话纠偏（必须优先反思并按此调整路径）：「${interveneText}」` : ""}。已锁定目标客户：${effectiveCustomer.company}，筛选出 ${targetDeals.length} 条商机${targetDeals.length === 1 ? `（唯一商机：${topDealTitle}，金额 USD $${topDealAmt.toLocaleString()}）` : ""}${templateLabel ? `，指定模板：${templateLabel}` : ""}。请用 3 行以内中文直接回应老板的每项要求，如果是纠偏请先认错并说明新路径。`,
+      { maxTokens: 700, timeoutMs: 90_000 }
     );
     const cmdElapsed = Date.now() - tStart + 14;
     const reflectionHeader = interveneText
@@ -1578,9 +1679,8 @@ export async function runMissionPipeline(params: {
           ? `🎯 已精准识别目标客户：**${effectiveCustomer.company}**（命中 ${targetDeals.length} 条商机）`
           : `🎯 目标范围：**${effectiveCustomer.company}**（筛选 ${targetDeals.length} 条商机）`;
     const tplNote = templateLabel ? `\n🎨 已锁定你指定的单据模板：**${templateLabel}**` : "";
-    const dynamicPlanText =
-      llmPlan ||
-      `${reflectionHeader}${scopeNote}${tplNote}\n拆解执行：\n• ① @${learnerBot.name} 核验该${targetDeals.length === 1 ? "唯一商机" : `${targetDeals.length} 条商机`}与客户档案字段\n• ② @${cliAnalyst?.name || "CLI 专员"} ${startFromPipeline ? "从「商机漏斗」入口点开商机并跳转单据平台" : "直接进入官方「单据平台」"}套用【${templateLabel || "定制B"}】生成并导出\n• ③ @${reviewer?.name || "风控审核官"} 核对金额与客户抬头无误后交付`;
+    // 拆解正文必须来自模型：本地只补「锁定哪条商机/哪个模板」这类事实字段，不补话术
+    const dynamicPlanText = `${reflectionHeader}${scopeNote}${tplNote}\n${llmPlan}`;
 
     pushChat({ id: commander.id, name: commander.name, tier: "commander" }, "dispatch", `${routingBanner}${dynamicPlanText}`, cmdElapsed);
     addParticipant(commander, "外贸总控官", wantsLargestOne ? `锁定唯一最大商机${templateShort ? `·${templateShort}` : ""}` : "拆解单证/PDF 导出方案", cmdElapsed);
@@ -1989,18 +2089,21 @@ export async function runMissionPipeline(params: {
     addParticipant(cliAnalyst, "CLI 专员", isLeadOutreachGoal ? "沙箱筛选未触达线索" : "CLI 沙箱核算 FOB 价", cliRes.elapsedMs || 65);
   }
 
-  // Step 4: 一级 · 商务报价主管生成外语回复草稿（支持真实 API 或高质量外贸模板兜底）
+  // Step 4: 一级 · 商务报价主管生成外语回复草稿
+  // 草稿必须是模型写的：调不通就整单停下（之前这里接一段写死的英文模板，
+  // 界面显示"报价主管已完成"，其实模型没参与，属于假装干活）
+  if (!quoteLead) {
+    throw new MissionIntelligenceUnavailableError(
+      "缺少可用的商务报价岗位，无法起草回复，已停止执行",
+      "到「Bot 军团」启用商务报价主管后再发起任务"
+    );
+  }
   const tQuote = Date.now();
-  const llmDraft = quoteLead
-    ? await callApiBotOptional(
-        quoteLead,
-        `Customer: ${customer.company} (${customer.country}). Goal: ${params.goal}. Verified KB: ${kbFactLines.join("; ")}. Calc: qty=${qty}, unit=$${calcResult.unitUsd}, total FOB=$${calcResult.fobTotalUsd}, leadTime=${calcResult.leadTime}. Draft a concise, high-conversion English WhatsApp quotation reply (max 120 words) asking to confirm power supply & flange size.`
-      )
-    : null;
-
-  const draftReply =
-    llmDraft ||
-    `Hi ${customer.contact || "there"}, thanks for your inquiry!\n\nBased on your process requirements, we recommend our inline analytical series (${qty} units):\n• Total FOB Price: USD ${calcResult.fobTotalUsd.toLocaleString()} (Unit: USD ${calcResult.unitUsd.toLocaleString()}${extraDiscPct ? `, incl. ${extraDiscPct}% special partner discount` : ""})\n• Lead Time: ${calcResult.leadTime} | Warranty: 12 months with remote commissioning support\n\nBefore I issue the formal Proforma Invoice (PI), could you kindly confirm your site power supply (220V AC / 24V DC) and pipe flange standard? Happy to send the PDF datasheet right away!`;
+  const draftReply = await callBotModelOrStop(
+    quoteLead,
+    `Customer: ${customer.company} (${customer.country}). Goal: ${params.goal}. Verified KB: ${kbFactLines.join("; ")}. Calc: qty=${qty}, unit=$${calcResult.unitUsd}, total FOB=$${calcResult.fobTotalUsd}, leadTime=${calcResult.leadTime}. Draft a concise, high-conversion English WhatsApp quotation reply (max 120 words) asking to confirm power supply & flange size.`,
+    { maxTokens: 700, timeoutMs: 90_000 }
+  );
 
   mission.blackboard.draftReply = draftReply;
   mission.blackboard.quoteSummary = `数量 ${qty} 台 · FOB USD ${calcResult.fobTotalUsd.toLocaleString()} · 交期 ${calcResult.leadTime}`;
@@ -2318,6 +2421,31 @@ export function upsertSopWorkflow(input: Partial<SopWorkflow> & { name: string }
   return created;
 }
 
+/**
+ * 当前是否有"能思考"的模型。
+ *
+ * 为什么要有这个检查：老板明确要求「Bot 失去智能能力时停下工作」。
+ * 之前 callApiBotOptional 失败会静默 return null，流水线继续用模板假装跑完，
+ * 结果是把「筛选欧洲客户分级触达」办成「报价 3 台」，比直接报错危险得多。
+ * 现在凡是需要规划/决策的地方，先过这道门；不过就停机。
+ */
+export function hasUsableAiModel(): { ok: boolean; modelName: string; reason: string } {
+  const usable = (getStore().aiModelConfigs || []).filter((c) => c.enabled && c.apiKey);
+  if (!usable.length) {
+    return { ok: false, modelName: "", reason: "没有启用中的 AI 模型（缺 apiKey 或全部禁用）" };
+  }
+  const picked = usable.find((c) => c.useEmailDraft) || usable[0];
+  return {
+    ok: true,
+    modelName: String(picked.model || picked.name || ""),
+    reason: String(picked.name || picked.model || "")
+  };
+}
+
+/**
+ * 模板兜底生成 SOP —— 保留但**不再对外冒充 AI**。
+ * 只有老板在界面上明确点了「用内置模板兜底」才会走这里，前端必须标注 degraded。
+ */
 export function generateSopFromPrompt(promptText: string): SopWorkflow {
   const text = promptText.trim();
   const isNight = /(晚上|夜间|22|跨时区|睡觉)/i.test(text);

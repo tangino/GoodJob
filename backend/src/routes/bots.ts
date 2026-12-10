@@ -16,6 +16,7 @@ import {
   detectLocalCliRuntimes,
   dryRunSopWorkflow,
   generateSopFromPrompt,
+  hasUsableAiModel,
   getCapabilityCatalog,
   getCapabilityDomainSummary,
   getMissionCliHistory,
@@ -31,6 +32,8 @@ import {
   upsertSopWorkflow,
   type BotProfile
 } from "../bot-orchestrator/engine.js";
+import { generateSopWithAi, SopIntelligenceUnavailableError } from "../bot-orchestrator/sop-generator.js";
+import { MissionIntelligenceUnavailableError } from "../bot-orchestrator/mission-intent.js";
 
 const botPayloadSchema = z.object({
   id: z.string().trim().optional(),
@@ -297,8 +300,23 @@ export function registerBotWorkforceRoutes(app: Express): void {
         enableRedBlue: z.boolean().optional().default(false)
       })
       .parse(req.body || {});
-    const mission = await runMissionPipeline(body);
-    res.status(201).json({ ok: true, mission });
+    // 智能不可用 → 503 停机（不是 500）。任务不会入库，也不会用模板假装跑完。
+    try {
+      const mission = await runMissionPipeline(body);
+      res.status(201).json({ ok: true, mission });
+    } catch (error) {
+      if (error instanceof MissionIntelligenceUnavailableError) {
+        res.status(503).json({
+          ok: false,
+          code: error.code,
+          message: error.message,
+          detail: error.detail,
+          stopped: true
+        });
+        return;
+      }
+      throw error;
+    }
   }));
 
   // 作战室老板实时插话纠偏
@@ -339,12 +357,56 @@ export function registerBotWorkforceRoutes(app: Express): void {
   app.post("/api/bots/workflows", requireAuth, asyncRoute(async (req, res) => {
     const body = req.body || {};
     if (typeof body.prompt === "string" && body.prompt.trim()) {
-      const created = generateSopFromPrompt(body.prompt.trim());
-      res.status(201).json({ ok: true, workflow: created });
+      // 真·模型生成：模型读指令、从真实 Bot 清单里选岗位、拆步骤。
+      // 模型不可用就 503 停机，绝不静默回退成模板（那会让老板以为 AI 读懂了）。
+      try {
+        const result = await generateSopWithAi({
+          goal: body.prompt.trim(),
+          bots: getWorkforceState().bots,
+          preferredModel: typeof body.model === "string" ? body.model : ""
+        });
+        const saved = upsertSopWorkflow({ ...result.workflow, name: result.workflow.name });
+        res.status(201).json({
+          ok: true,
+          workflow: saved,
+          generatedBy: result.model,
+          interpretation: result.interpretation,
+          elapsedMs: result.elapsedMs,
+          degraded: false
+        });
+      } catch (error) {
+        if (error instanceof SopIntelligenceUnavailableError) {
+          res.status(503).json({
+            ok: false,
+            code: error.code,
+            message: error.message,
+            detail: error.detail,
+            degraded: false
+          });
+          return;
+        }
+        throw error;
+      }
       return;
     }
     const saved = upsertSopWorkflow(body);
     res.json({ ok: true, workflow: saved });
+  }));
+
+  // 显式模板兜底：只有老板主动点「用内置模板兜底」才走这里，返回里标 degraded=true
+  app.post("/api/bots/workflows/template-fallback", requireAuth, asyncRoute(async (req, res) => {
+    const prompt = String((req.body || {}).prompt || "").trim();
+    if (!prompt) {
+      res.status(400).json({ ok: false, message: "请先描述你想建的 SOP 流程" });
+      return;
+    }
+    const created = generateSopFromPrompt(prompt);
+    res.status(201).json({
+      ok: true,
+      workflow: created,
+      degraded: true,
+      warning: "这是内置模板拼出的流程，没有经过 AI 分析你的指令，请逐条核对后再启用"
+    });
   }));
 
   app.post("/api/bots/workflows/:id/toggle", requireAuth, asyncRoute(async (req, res) => {

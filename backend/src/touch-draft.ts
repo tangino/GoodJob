@@ -6,7 +6,9 @@
  *
  * 为什么放在这里而不是各自实现一份：
  * - 弹窗点按钮和命令行跑批必须出一样的结果，否则「命令行调好了、界面上又变了」；
- * - 模型漏写某条时统一回落到模板渲染，两边都不会出现「这条没稿」的空洞。
+ * - **模型没写成 = 整次停下**：之前是「漏哪条就拿模板补哪条」，界面上标个「模板兜底」，
+ *   老板以为 10 条都是 AI 写的，实际可能是 10 条模板。现在一批没写成直接抛错，
+ *   一条稿都不给，让调用方明确告诉老板「智能不可用，已停止」。
  */
 import { getAiConfig } from "./server-core/ai-config.js";
 import { callAiModelResilient } from "./ai-model-runtime.js";
@@ -20,6 +22,17 @@ import {
 } from "./lead-touch.js";
 import { getStore } from "./store.js";
 import type { Lead, SessionUser } from "./types.js";
+
+/** 写稿智能不可用：没有可用模型、全部调不通、或模型漏写线索 → 整次停止，不用模板顶替。 */
+export class TouchDraftUnavailableError extends Error {
+  readonly code = "AI_UNAVAILABLE";
+  readonly detail: string;
+  constructor(message: string, detail = "") {
+    super(message);
+    this.name = "TouchDraftUnavailableError";
+    this.detail = detail;
+  }
+}
 
 export type TouchDraftChannel = "whatsapp" | "email";
 
@@ -187,13 +200,15 @@ export async function generateTouchDrafts(options: TouchDraftOptions): Promise<T
 
   const candidates = aiCandidates(session, options.model || "");
   if (!candidates.length) {
-    throw new Error("没有启用中的 AI 模型配置：到「AI 模型配置」里启用一个带 apiKey 的模型再来");
+    throw new TouchDraftUnavailableError(
+      "没有启用中的 AI 模型配置，已停止写稿",
+      "到「AI 模型配置」里启用一个带 apiKey 的模型再来（不会用模板顶替）"
+    );
   }
 
   const byLead = new Map<string, { subject: string; message: string }>();
   const failures: string[] = [];
   let usedModel = "";
-  let failedBatches = 0;
 
   const batches: Lead[][] = [];
   for (let i = 0; i < leads.length; i += LEAD_TOUCH_DRAFT_BATCH) batches.push(leads.slice(i, i + LEAD_TOUCH_DRAFT_BATCH));
@@ -217,9 +232,11 @@ export async function generateTouchDrafts(options: TouchDraftOptions): Promise<T
       }
     }
     if (!answer) {
-      // 这批模型全没通：留空，下面统一按模板渲染，不让一条失败拖垮整批
-      failedBatches += 1;
-      continue;
+      // 这批模型全没通：整次停下。绝不拿模板补一条假装 AI 写过
+      throw new TouchDraftUnavailableError(
+        `第 ${index + 1}/${batches.length} 批写稿时模型全部调不通，已停止（没有用模板顶替）`,
+        failures.join("\n")
+      );
     }
     for (const item of extractJsonArray(answer.content)) {
       if (!item || typeof item !== "object") continue;
@@ -231,26 +248,28 @@ export async function generateTouchDrafts(options: TouchDraftOptions): Promise<T
     }
   }
 
+  const missing = leads.filter((lead) => !byLead.get(lead.id)?.message);
+  if (missing.length) {
+    throw new TouchDraftUnavailableError(
+      `模型只写成 ${leads.length - missing.length}/${leads.length} 条，已停止（没有用模板补齐剩下的 ${missing.length} 条）`,
+      `漏写：${missing.slice(0, 5).map((lead) => lead.company || lead.id).join("、")}`
+    );
+  }
+
   const drafts: TouchDraft[] = leads.map((lead) => {
-    const hit = byLead.get(lead.id);
-    const message = hit?.message || renderTouchTemplate(template, touchTemplateVars(lead, session.name)).trim();
+    const hit = byLead.get(lead.id)!;
+    const message = hit.message;
     return {
       leadId: lead.id,
       company: lead.company || "",
       contact: lead.contact || "",
       country: lead.country || "",
-      subject: hit?.subject || renderTouchTemplate(LEAD_TOUCH_DEFAULT_EMAIL_SUBJECT, touchTemplateVars(lead, session.name)).trim(),
+      subject: hit.subject || renderTouchTemplate(LEAD_TOUCH_DEFAULT_EMAIL_SUBJECT, touchTemplateVars(lead, session.name)).trim(),
       message,
-      source: hit?.message ? "ai" : "template",
+      source: "ai",
       chars: message.length
     };
   });
 
-  const warning = !usedModel
-    ? `AI 暂时调不通，${leads.length} 条都按模板生成了${failures.length ? `（${failures.slice(0, 2).join("；")}）` : ""}`
-    : failedBatches
-      ? `有 ${failedBatches}/${batches.length} 批模型没写成，那几批按模板兜底`
-      : "";
-
-  return { drafts, model: usedModel, template, prompt: customPrompt, warning };
+  return { drafts, model: usedModel, template, prompt: customPrompt, warning: "" };
 }

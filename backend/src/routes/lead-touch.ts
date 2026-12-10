@@ -29,7 +29,7 @@ import {
   touchTemplateVars
 } from "../lead-touch.js";
 import { asyncRoute } from "../server-core.js";
-import { generateTouchDrafts } from "../touch-draft.js";
+import { generateTouchDrafts, TouchDraftUnavailableError } from "../touch-draft.js";
 import { LEAD_REPLY_LOOKBACK_DAYS, LEAD_REPLY_POLL_MS, getLeadReplyRepository, lastLeadReplyScan } from "../lead-reply.js";
 import { readJsonSetting, writeJsonSetting } from "../json-settings.js";
 import { getStore } from "../store.js";
@@ -260,13 +260,29 @@ export function registerLeadTouchRoutes(app: Express) {
     const saved = await readJsonSetting<SavedLeadTouchTemplate>(leadTouchTemplateKey(req.user!.id), {});
     const template = body.template.trim() || saved.template || LEAD_TOUCH_DEFAULT_TEMPLATE;
     const prompt = body.prompt.trim() || saved.prompt || "";
-    const generated = await generateTouchDrafts({
-      session: req.user!,
-      leads,
-      channel: body.channel,
-      template,
-      prompt
-    });
+    // 智能不可用 → 503 停机：一条稿都不返回，前端明确告诉老板「已停止」，绝不拿模板顶替
+    let generated;
+    try {
+      generated = await generateTouchDrafts({
+        session: req.user!,
+        leads,
+        channel: body.channel,
+        template,
+        prompt
+      });
+    } catch (error) {
+      if (error instanceof TouchDraftUnavailableError) {
+        res.status(503).json({
+          ok: false,
+          code: error.code,
+          message: error.message,
+          detail: error.detail,
+          stopped: true
+        });
+        return;
+      }
+      throw error;
+    }
     // 提示词跟着账号记住：下次打开弹窗直接带出，不用重新敲
     if (body.prompt.trim() && body.prompt.trim() !== (saved.prompt || "")) {
       await writeJsonSetting(leadTouchTemplateKey(req.user!.id), { ...saved, prompt: body.prompt.trim() });

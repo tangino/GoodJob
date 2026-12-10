@@ -1127,7 +1127,9 @@ function renderAll(): void {
                 ? "已完成"
                 : m.status === "waiting_approval"
                   ? "待批准"
-                  : "已驳回";
+                  : m.status === "failed"
+                    ? "已停机"
+                    : "已驳回";
           const hasPdf = (m.blackboard.artifacts || []).some((a) => a.downloadUrl);
           return `<button type="button" class="bw-task-item ${isAct ? "active" : ""}" data-bw-mission="${escapeHtml(m.id)}">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
@@ -1922,22 +1924,63 @@ export async function initBotWorkforce(): Promise<void> {
       if (!activeMissionId) { toast("请先选择一个任务再丢拖鞋", "error"); return; }
       void sendBossFeedback({ missionId: activeMissionId, kind: "slipper", anchor: ev.currentTarget as HTMLElement });
     });
-    qs<HTMLButtonElement>("#bwSopMagicGenBtn")?.addEventListener("click", async () => {
+    qs<HTMLButtonElement>("#bwSopMagicGenBtn")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget as HTMLButtonElement | null;
       const inp = qs<HTMLInputElement>("#bwSopMagicInput");
       const prompt = inp?.value.trim() || "";
       if (!prompt) {
         toast("请先用一句话描述你想建的 SOP 流程", "error");
         return;
       }
-      const res = await botApi<{ workflow: SopWorkflowItem }>("/api/bots/workflows", {
-        method: "POST",
-        body: JSON.stringify({ prompt })
-      });
-      if (inp) inp.value = "";
-      activeSopId = res.workflow.id;
-      sopSubView = "studio";
-      toast("AI 已生成 4 段 SOP 剧本，可直接微调或试跑！", "success");
-      await refreshOverview();
+      const originalLabel = btn?.textContent || "✨ 生成";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "🧠 模型分析中…";
+      }
+      try {
+        const res = await botApi<{
+          workflow: SopWorkflowItem;
+          generatedBy?: string;
+          interpretation?: string;
+          degraded?: boolean;
+        }>("/api/bots/workflows", {
+          method: "POST",
+          body: JSON.stringify({ prompt })
+        });
+        if (inp) inp.value = "";
+        activeSopId = res.workflow.id;
+        sopSubView = "studio";
+        const stepCount = res.workflow.steps?.length || 0;
+        if (res.degraded) {
+          toast("⚠ 用的是内置模板，未经过 AI 分析，请逐条核对", "error");
+        } else {
+          toast(`${res.generatedBy || "AI"} 已读懂指令，生成 ${stepCount} 步 SOP`, "success");
+        }
+        await refreshOverview();
+        // 把"它理解成了什么"直接贴给老板，漏了哪条一眼能看出来
+        const resultBox = qs<HTMLElement>("#bwSopMagicResult");
+        if (resultBox) {
+          if (res.interpretation) {
+            resultBox.hidden = false;
+            resultBox.textContent = `🧠 ${res.generatedBy || "AI"} 理解的执行路径：\n${res.interpretation}`;
+          } else {
+            resultBox.hidden = true;
+          }
+        }
+      } catch (error) {
+        // 智能不可用：明确停机，不说"生成失败"糊过去
+        const err = error as Error & { status?: number; code?: string };
+        if (err.status === 503 || err.code === "AI_UNAVAILABLE") {
+          toast("Bot 失去智能能力，已停止生成（不会用模板顶替）。请检查「AI 模型配置」", "error");
+        } else {
+          toast(err.message || "生成 SOP 失败", "error");
+        }
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = originalLabel;
+        }
+      }
     });
     qs<HTMLButtonElement>("#bwReplayAnimBtn")?.addEventListener("click", () => {
       const m = currentData?.missions.find((x) => x.id === activeMissionId);
@@ -2209,7 +2252,13 @@ export async function initBotWorkforce(): Promise<void> {
           startSquadPlayback(latest);
         }
       } catch (err) {
-        toast(err instanceof Error ? err.message : "任务派发失败", "error");
+        // 智能不可用：明确告诉老板"已停机"，不要用"任务派发失败"糊过去
+        const e = err as Error & { status?: number; code?: string };
+        if (e.status === 503 || e.code === "AI_UNAVAILABLE") {
+          toast("Bot 失去智能能力，任务已停止（不会用模板假装执行）。请检查「AI 模型配置」", "error");
+        } else {
+          toast(e.message || "任务派发失败", "error");
+        }
       } finally {
         if (btn) { btn.disabled = false; btn.textContent = "🚀 直接派任务"; }
         // 派发完自动清空手动指定客户与指定工作流，下一次依然是纯粹自主拆解

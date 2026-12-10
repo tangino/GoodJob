@@ -110,7 +110,14 @@ export async function callAiModel(
     url: string,
     init?: RequestInit
   ) => Promise<globalThis.Response>,
-  timeoutMs = AI_MODEL_TIMEOUT_MS
+  timeoutMs = AI_MODEL_TIMEOUT_MS,
+  /**
+   * 输出上限（OpenAI 兼容协议用）。
+   * 不传时沿用服务端默认——但推理型模型（如 gpt-5.6-sol）会一直思考到超时，
+   * 实测同一个 prompt 加 max_tokens 后 30 秒返回、不加则 75 秒仍无响应。
+   * 需要结构化输出的调用（SOP 生成、意图分类）必须显式传这个值。
+   */
+  maxTokens?: number
 ) {
   const protocol = config.protocol || "openai-compatible";
   const endpointBase = config.baseUrl.replace(/\/+$/, "");
@@ -260,6 +267,10 @@ export async function callAiModel(
       if (!compatibilityMode && !reasoningModelWithoutTemperature(config.model)) {
         body.temperature = config.temperature ?? 0.1;
       }
+      // 推理型模型不设上限会无限思考；结构化输出场景显式限流
+      if (typeof maxTokens === "number" && maxTokens > 0) {
+        body.max_tokens = maxTokens;
+      }
       const response = await request(endpoint, {
         method: "POST",
         signal: controller.signal,
@@ -320,16 +331,17 @@ export async function callAiModelResilient(
   config: AiModelConfig,
   prompt: string,
   maxInputChars = 12_000,
-  timeoutMs = AI_MODEL_TIMEOUT_MS
+  timeoutMs = AI_MODEL_TIMEOUT_MS,
+  maxTokens?: number
 ): Promise<{ content: string; model: string; fallbackUsed: boolean }> {
   try {
-    const content = await callAiModel(config, prompt, maxInputChars, undefined, timeoutMs);
+    const content = await callAiModel(config, prompt, maxInputChars, undefined, timeoutMs, maxTokens);
     return { content, model: config.model, fallbackUsed: false };
   } catch (error) {
     const fallback = aiFallbackModelFor(config);
     const detail = error instanceof Error ? error.message : String(error);
     if (!fallback || fallback === config.model || !AI_QUOTA_OR_REGION_FAILURE.test(detail)) throw error;
-    const content = await callAiModel({ ...config, model: fallback }, prompt, maxInputChars, undefined, timeoutMs);
+    const content = await callAiModel({ ...config, model: fallback }, prompt, maxInputChars, undefined, timeoutMs, maxTokens);
     return { content, model: fallback, fallbackUsed: true };
   }
 }

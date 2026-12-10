@@ -721,7 +721,7 @@ function renderAiDrafts() {
   if (!rows.length) {
     list.innerHTML = "";
     if (note) note.textContent = ready
-      ? `将给 ${ready} 条线索各写一句；没写到的仍按模板发。`
+      ? `将给 ${ready} 条线索各写一句；模型写不成就整次停下，不会用模板补。`
       : "这批线索都发不了，先看右侧名单的原因。";
     return;
   }
@@ -735,7 +735,7 @@ function renderAiDrafts() {
       </div>
       <p class="ltouch-ai-text">${escapeHtml(draft.message)}</p>
     </li>`).join("");
-  if (note) note.textContent = `已写 ${rows.length} 条；创建任务时各发各的，没写到的按模板。`;
+  if (note) note.textContent = `已写 ${rows.length} 条；创建任务时各发各的。`;
   // 生成后把结果滚进视野：左栏内容比可视区高，不滚用户会以为「点了没反应」
   list.scrollIntoView({ block: "nearest" });
 }
@@ -752,7 +752,7 @@ async function runAiDraft() {
     return;
   }
   const ids = ready.slice(0, AI_DRAFT_MAX);
-  if (ready.length > AI_DRAFT_MAX) toast(`一次最多写 ${AI_DRAFT_MAX} 条，多的仍按模板发`);
+  if (ready.length > AI_DRAFT_MAX) toast(`一次最多写 ${AI_DRAFT_MAX} 条，多的按「统一模板」发`);
   const template = qs<HTMLTextAreaElement>("#ltouchTemplate")?.value.trim() || "";
   const prompt = qs<HTMLTextAreaElement>("#ltouchAiPrompt")?.value.trim() || "";
   const button = qs<HTMLButtonElement>("#ltouchAiDraftBtn");
@@ -796,6 +796,14 @@ async function runAiDraft() {
       );
     }
   } catch (error) {
+    // 后端判定「模型不可用」会回 503 + AI_UNAVAILABLE：这次一条稿都没有，也不存在模板兜底
+    const code = (error as Error & { code?: string }).code;
+    if (code === "AI_UNAVAILABLE") {
+      aiDrafts = new Map();
+      if (note) note.textContent = `智能不可用，已停止：${error instanceof Error ? error.message : "模型调不通"}（没有用模板顶替，一条稿都没生成）`;
+      toast("Bot 失去智能能力，写稿已停止", "error");
+      return;
+    }
     if (note) note.textContent = "生成失败：可以重试，或切回「统一模板」直接发";
     toast(error instanceof Error ? error.message : "AI 写稿失败", "error");
   } finally {
