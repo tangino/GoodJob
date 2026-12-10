@@ -80,6 +80,30 @@ export function detectIntents(text: string): string[] {
   return hits.length ? hits.slice(0, 3) : ["spec"];
 }
 
+/**
+ * 每类意图的应答策略：不只是「用什么技巧」，而是「哪些话能说、哪些一个字都不能松」。
+ * forcedHuman 的意图无论模型多有把握都要人接——这是规范层，不是风格层。
+ */
+export const INTENT_POLICY: Record<string, { label: string; rule: string; forcedHuman?: boolean }> = {
+  complaint: {
+    label: "投诉/售后",
+    rule: "先接住情绪，一句话，不解释原因、不承诺赔偿或免费更换，结尾说人马上跟进",
+    forcedHuman: true
+  },
+  agent: { label: "代理/经销", rule: "问清市场和渠道，不承诺独家，只说 i will check with my manager" },
+  discount: { label: "压价", rule: "不松口、不报新价，先问订单量和规格，最多说 i will check what i can do" },
+  price: { label: "问价", rule: "不写任何具体数字，问清型号和用途，说让销售出正式报价" },
+  payment: { label: "付款/合同", rule: "只确认收到，不承诺账期，细节交人工" },
+  shipping: { label: "交期/发货", rule: "不承诺天数或日期，说确认排产后回你" },
+  docs: { label: "要资料", rule: "给对应资料，加一句看完有疑问直接问" },
+  meeting: { label: "约会议", rule: "给两个时间段，问对方时区" },
+  spec: {
+    label: "参数/选型",
+    rule: "只引用事实条目里的数字；没有就说 i will check with the technical team，然后问一个关键工况"
+  },
+  first_contact: { label: "首次询盘", rule: "一句自我介绍 + 问他做什么物料或什么产线，别急着报价" }
+};
+
 export function techniquesFor(intents: string[]): KevinsaleTechnique[] {
   const ids = Array.from(new Set(intents.flatMap((i) => TECH_BY_INTENT[i] || [])));
   return ids.map((id) => KEVINSALE_TECHNIQUES.find((t) => t.id === id)).filter(Boolean) as KevinsaleTechnique[];
@@ -149,6 +173,15 @@ export function buildKevinsalePrompt(input: KevinsalePromptInput): { prompt: str
     "",
     "可引用的事实（只有这里有的才许说）：",
     kbLines,
+    "",
+    "【本轮应答策略（按意图，优先级高于文风）】",
+    intents.map((key) => {
+      const policy = INTENT_POLICY[key];
+      return policy ? `- ${policy.label}：${policy.rule}` : "";
+    }).filter(Boolean).join("\n"),
+    intents.some((key) => INTENT_POLICY[key]?.forcedHuman)
+      ? "- 这一轮必须把 needsHuman 设为 true，理由写在 reasonForHuman 里"
+      : "",
     "",
     "铁律：",
     "1. 一条只放一个意思，每条不超过 60 字符（最长 120），要说的多就用多行拆成 3–6 条；",
@@ -311,6 +344,118 @@ export function lintKevinsaleReply(reply: string): StyleVerdict {
   const penalty = issues.reduce((sum, i) => sum + (i.level === "error" ? 30 : i.level === "warn" ? 8 : 2), 0);
   const score = Math.max(0, 100 - penalty);
   return { score, issues, hardFail: issues.some((i) => i.level === "error"), bubbles };
+}
+
+/* ------------------------------------------------------------- 事实红线 */
+
+/**
+ * 事实红线与风格分是两套东西，故意分开：
+ *   风格分低 → 不像他，落草稿让人改；
+ *   事实红线 → 说错了，直接停发。
+ * 风格可以关（styleGuard=false），事实红线永远开。
+ */
+export interface FactContext {
+  /** 库内确认过的型号（任意大小写）。为空时跳过型号核对，避免误伤。 */
+  knownModels?: string[];
+}
+
+export interface FactViolation {
+  rule: string;
+  level: "error" | "warn";
+  message: string;
+  excerpt: string;
+}
+
+/** 这些大写串不是型号，别把 IP54 / RS485 当成产品。 */
+const NOT_A_MODEL = new Set([
+  "ISO", "CE", "IP", "RS485", "RS232", "USB", "PLC", "HMI", "AC", "DC", "FOB", "CIF", "EXW",
+  "MOQ", "OEM", "ODM", "LED", "LCD", "NIR", "TFT", "PID", "UPS", "KG", "MM", "CM", "PDF", "PDFs",
+  "USA", "EU", "UK", "UAE", "CN", "GST", "VAT", "T/T", "L/C"
+]);
+
+const MODEL_TOKEN = /\b([A-Z]{2,6}-?[A-Z]?\d{2,5}[A-Z0-9-]{0,6})\b/g;
+
+function normalizeModel(token: string) {
+  return token.replace(/[^A-Z0-9-]/gi, "").toUpperCase();
+}
+
+export function lintFactBoundaries(reply: string, ctx: FactContext = {}): FactViolation[] {
+  const text = String(reply || "");
+  if (!text.trim()) return [];
+  const out: FactViolation[] = [];
+
+  const price = text.match(/(?:[$€£¥]\s?\d[\d,.]*)|(?:\b\d[\d,.]*\s?(?:usd|eur|rmb|cny|dollars?)\b)|(?:\b(?:our|the|my)\s+(?:best\s+)?price\s+(?:is|will be|would be|starts at)\s*\d[\d,.]*)/i);
+  if (price) {
+    out.push({
+      rule: "fact-price",
+      level: "error",
+      message: "写了具体价格（价格只能由销售出正式报价）",
+      excerpt: price[0]
+    });
+  }
+
+  const leadTime = text.match(/(?:deliver\w*|ship\w*|dispatch\w*|lead\s*time|ready)\D{0,25}\b(\d{1,3})\s*(day|days|week|weeks|month|months)\b/i)
+    || text.match(/\b(\d{1,3})\s*(day|days|week|weeks)\b\D{0,40}(?:deliver\w*|ship\w*|ready)/i);
+  if (leadTime) {
+    out.push({
+      rule: "fact-leadtime",
+      level: "error",
+      message: "承诺了具体交期（天数/周数），库里没有排产依据",
+      excerpt: leadTime[0]
+    });
+  }
+
+  const hardPromise = text.match(/\b(lifetime\s+warranty|free\s+replacement|money\s+back|no\s+risk|100%\s*(?:sure|certain|accurate|guaranteed)|never\s+fail)\b/i);
+  if (hardPromise) {
+    out.push({
+      rule: "fact-commitment",
+      level: "error",
+      message: "越权承诺（终身保修 / 免费更换 / 100% 保证）",
+      excerpt: hardPromise[0]
+    });
+  } else if (/\bguarantee[ds]?\b/i.test(text)) {
+    out.push({
+      rule: "fact-commitment",
+      level: "warn",
+      message: "用了 guarantee，容易被当成合同承诺",
+      excerpt: text.match(/\bguarantee[ds]?\b/i)?.[0] || "guarantee"
+    });
+  }
+
+  const known = new Set((ctx.knownModels || []).map(normalizeModel).filter(Boolean));
+  if (known.size) {
+    const seen = new Set<string>();
+    for (const match of text.matchAll(MODEL_TOKEN)) {
+      const token = normalizeModel(match[1]);
+      if (!token || seen.has(token) || NOT_A_MODEL.has(token)) continue;
+      // IP54 / ISO9001 / RS485 / IEC60529 这类是标准与接口，不是型号
+      if (/^(IP|ISO|IEC|EN|GB|ASTM|RS|DIN|ANSI|UL|CSA)\d/.test(token)) continue;
+      // 纯字母或纯数字的都不是型号
+      if (!/[A-Z]/.test(token) || !/\d/.test(token)) continue;
+      seen.add(token);
+      if (known.has(token)) continue;
+      // 库里有 IM2000B、回复写 IM2000：不算编造，但要确认后缀
+      const near = [...known].find((model) => model.startsWith(token) || token.startsWith(model));
+      out.push({
+        rule: "fact-unknown-model",
+        level: near ? "warn" : "error",
+        message: near ? `${token} 在库里只有 ${near}，确认是不是同一型号` : `${token} 不在知识库里（可能是编的）`,
+        excerpt: match[1]
+      });
+    }
+  }
+
+  return out;
+}
+
+/** 事实红线打回：明确告诉模型「哪句不能出现」，比笼统说「注意事实」有效。 */
+export function factRepairNote(violations: FactViolation[]): string {
+  return [
+    "上一版触碰了事实红线，必须改掉：",
+    ...violations.filter((v) => v.level === "error").map((v) => `- ${v.message}：「${v.excerpt}」`),
+    "",
+    "改成：不报数字、不报交期、不承诺保修；不知道的就说 i will check with the technical team。仍只输出 JSON。"
+  ].join("\n");
 }
 
 /** 重写指令：把命中的问题原样丢回给模型，比「再写一次」有效。 */

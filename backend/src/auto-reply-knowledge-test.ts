@@ -11,6 +11,7 @@
  */
 import {
   extractSignals,
+  guessLanguage,
   inboundContext,
   isPlaceholderMessage,
   looksLikeModel,
@@ -91,6 +92,12 @@ check("上下文：客户一句话拆成多条时，前几条不会被丢掉", (
   ], 3);
   return /IM2000B/.test(context) && /corn/.test(context) && /manual/.test(context);
 });
+
+check("客户只发 [图片] 不判成中文", () => guessLanguage("[图片]") === "英语（或客户上一句用的语言）");
+check("[图片] + 英文混排不判中文", () => guessLanguage("[图片] Like baby food") === "英语（或客户上一句用的语言）");
+check("英文正文判成英语", () => guessLanguage("Like baby food, flakes") === "英语（或客户上一句用的语言）");
+check("西语问价判成西班牙语", () => guessLanguage("¿Cuál es el precio del medidor?") === "西班牙语");
+check("中文仍判成中文", () => guessLanguage("这个多少钱") === "中文");
 
 const failed = checks.filter((row) => !row.ok);
 for (const row of checks) console.log(`${row.ok ? "✓" : "✗"} ${row.name}${row.ok ? "" : ` —— ${row.detail || ""}`}`);

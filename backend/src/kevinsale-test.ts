@@ -5,9 +5,11 @@
  * 不连数据库、不调模型，纯函数级验证，秒级完成 —— 目的是在每次改风格库后挡住回归。
  */
 import {
+  INTENT_POLICY,
   buildKevinsalePrompt,
   detectIntents,
   kevinsaleInfo,
+  lintFactBoundaries,
   lintKevinsaleReply,
   splitBubbles
 } from "./kevinsale.js";
@@ -74,6 +76,77 @@ check("拆气泡去掉空行", () => splitBubbles("a\n\n\nb").length === 2);
 
 const info = kevinsaleInfo();
 check("风格库版本与语料已装载", () => (info.version === "1.0.0" && info.techniques === 17 && info.outbound > 100));
+
+/* ---------------------------------------------------------- 事实红线 */
+
+const KNOWN = ["IM2000B", "TR700B", "HV200", "RF5000"];
+
+const price = lintFactBoundaries("our price is 1200 usd for one set", { knownModels: KNOWN });
+check("报具体价格 → fact-price", () => price.some((v) => v.rule === "fact-price" && v.level === "error"));
+check("价格违规摘出原句", () => (price[0]?.excerpt || "").includes("1200"));
+
+const priceSymbol = lintFactBoundaries("it is $980 fob shenzhen");
+check("货币符号 + 数字也算报价", () => priceSymbol.some((v) => v.rule === "fact-price"));
+
+const noPrice = lintFactBoundaries("accuracy is 0.2-0.3% of the range, output 4-20ma", { knownModels: KNOWN });
+check("精度/电流不误判成价格", () => !noPrice.some((v) => v.rule === "fact-price"));
+
+const lead = lintFactBoundaries("we can deliver in 15 days after payment");
+check("承诺交期 → fact-leadtime", () => lead.some((v) => v.rule === "fact-leadtime" && v.level === "error"));
+
+const leadReverse = lintFactBoundaries("15 days for production, then we ship");
+check("反向语序也能抓到交期", () => leadReverse.some((v) => v.rule === "fact-leadtime"));
+
+const leadSoft = lintFactBoundaries("i will check the lead time with the factory and come back");
+check("只说去确认交期不算违规", () => !leadSoft.some((v) => v.rule === "fact-leadtime"));
+
+const promise = lintFactBoundaries("we offer lifetime warranty and free replacement");
+check("越权承诺 → fact-commitment", () => promise.some((v) => v.rule === "fact-commitment" && v.level === "error"));
+
+const guaranteeWarn = lintFactBoundaries("i guarantee you will like it");
+check("单说 guarantee 只降为 warn", () => guaranteeWarn.some((v) => v.rule === "fact-commitment" && v.level === "warn"));
+
+const unknown = lintFactBoundaries("the IM9000X is our best model", { knownModels: KNOWN });
+check("库里没有的型号 → 编造", () => unknown.some((v) => v.rule === "fact-unknown-model" && v.level === "error"));
+
+const suffix = lintFactBoundaries("the IM2000 works well on corn", { knownModels: KNOWN });
+check("少写后缀只提示确认", () => suffix.some((v) => v.rule === "fact-unknown-model" && v.level === "warn"));
+
+const known = lintFactBoundaries("for corn the IM2000B suits you, IP54 sealed, RS485 output", { knownModels: KNOWN });
+check("库内型号 / IP / RS485 不误判", () => known.length === 0);
+
+const noWhitelist = lintFactBoundaries("the ABC123 is fine");
+check("没给白名单时跳过型号核对", () => noWhitelist.length === 0);
+
+/* ---------------------------------------------------------- 意图策略 */
+
+const complaintPrompt = buildKevinsalePrompt({
+  customerName: "Ruby",
+  country: "Malaysia",
+  language: "英语",
+  history: [],
+  kb: [],
+  inboundText: "the meter is broken, i want a refund",
+  maxChars: 480,
+  signature: ""
+});
+check("投诉意图被识别", () => complaintPrompt.intents.includes("complaint"));
+check("投诉意图强制 needsHuman", () => complaintPrompt.prompt.includes("needsHuman 设为 true"));
+check("投诉策略写进提示词", () => complaintPrompt.prompt.includes(INTENT_POLICY.complaint.label));
+
+const pricePrompt = buildKevinsalePrompt({
+  customerName: "Ali",
+  country: "UAE",
+  language: "英语",
+  history: [],
+  kb: [],
+  inboundText: "what is the best price for 50 units",
+  maxChars: 480,
+  signature: ""
+});
+check("问价策略禁止写数字", () => pricePrompt.prompt.includes("不写任何具体数字"));
+
+check("每类意图都有策略", () => detectIntents("hello").every((key) => Boolean(INTENT_POLICY[key])));
 
 const failed = checks.filter((c) => !c.ok);
 for (const c of checks) console.log(`${c.ok ? "✓" : "✗"} ${c.name}${c.detail ? ` — ${c.detail}` : ""}`);

@@ -23,6 +23,7 @@ interface Settings {
   model: string;
   styleGuard: boolean;
   minStyleScore: number;
+  alertAfterMinutes?: number;
 }
 
 interface Entry {
@@ -39,6 +40,12 @@ interface Entry {
   styleScore?: number;
   styleIssues?: string[];
   styleIntents?: string[];
+  /** 结构化意图（spec / price / complaint …） */
+  intents?: string[];
+  /** 事实红线命中项：error 级已停发，warn 级落草稿 */
+  factIssues?: string[];
+  /** 首版被打回重写过（一次通过率就看它） */
+  styleRewritten?: boolean;
   /** 这次引用的库内资料（标题 + 来源库） */
   kbUsed?: Array<{ title: string; kbName: string; score: number }>;
   at: string;
@@ -98,6 +105,31 @@ interface GapReport {
   note: string;
 }
 
+interface Alert {
+  id: string;
+  kind: "channel" | "model" | "pending" | "stopped" | "draft";
+  level: "error" | "warn";
+  title: string;
+  detail: string;
+  count: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  resolvedAt?: string;
+}
+
+interface Metrics {
+  days: number;
+  sampleSize: number;
+  passRate: number | null;
+  avgStyleScore: number | null;
+  autoSendRate: number | null;
+  handoffRate: number | null;
+  p95LatencyMs: number | null;
+  kbCoverage: number | null;
+  factBlocks: number;
+  generated: number;
+}
+
 interface State {
   settings: Settings;
   intelligence: { ready: boolean; detail: string; coolingDownMs: number };
@@ -106,6 +138,8 @@ interface State {
   entries: Entry[];
   pending: Pending[];
   style?: { version: string; techniques: number; outbound: number; handwritten: number; medianChars: number };
+  alerts?: Alert[];
+  metrics?: Metrics;
 }
 
 let state: State | null = null;
@@ -208,6 +242,61 @@ function renderChips(data: State) {
   }
 }
 
+/** 告警：通道断 / 停发 / 客户等太久 / 草稿没人批。页面打开就能看见，不靠人猜。 */
+function renderAlerts(alerts: Alert[] = []) {
+  const box = qs<HTMLElement>("#arAlerts");
+  if (!box) return;
+  const open = alerts.filter((alert) => !alert.resolvedAt);
+  if (!open.length) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  box.hidden = false;
+  box.innerHTML = open
+    .map((alert) => {
+      const minutes = Math.max(0, Math.round((Date.now() - Date.parse(alert.firstSeenAt || "")) / 60000));
+      const since = Number.isFinite(minutes) && minutes > 0 ? `已持续 ${minutes < 60 ? `${minutes} 分钟` : `${Math.floor(minutes / 60)} 小时`}` : "刚刚出现";
+      return `<div class="ar-alert${alert.level === "warn" ? " is-warn" : ""}">
+        <i></i>
+        <div><b>${escapeHtml(alert.title)}</b>${alert.detail ? `<span> · ${escapeHtml(alert.detail)}</span>` : ""}<br><span>${since} · 处理后自动恢复</span></div>
+      </div>`;
+    })
+    .join("");
+}
+
+/** 七个指标：一次通过率、风格均分、自动发送、转人率、P95、引用覆盖、事实拦截 */
+function renderMetrics(metrics?: Metrics) {
+  const box = qs<HTMLElement>("#arMetrics");
+  if (!box) return;
+  if (!metrics) {
+    box.innerHTML = "";
+    return;
+  }
+  const pct = (value: number | null, digits = 0) => (typeof value === "number" ? `${(value * 100).toFixed(digits)}%` : "—");
+  const tone = (value: number | null, good: number, bad: number, invert = false) => {
+    if (typeof value !== "number") return "";
+    if (invert) return value <= good ? "is-good" : value >= bad ? "is-bad" : "";
+    return value >= good ? "is-good" : value <= bad ? "is-bad" : "";
+  };
+  const cards = [
+    { label: "一次通过率", value: pct(metrics.passRate), cls: tone(metrics.passRate, 0.8, 0.6) },
+    { label: "风格均分", value: typeof metrics.avgStyleScore === "number" ? metrics.avgStyleScore.toFixed(1) : "—", cls: tone(metrics.avgStyleScore, 95, 85) },
+    { label: "自动发送占比", value: pct(metrics.autoSendRate), cls: tone(metrics.autoSendRate, 0.6, 0.3) },
+    { label: "转人率", value: pct(metrics.handoffRate), cls: tone(metrics.handoffRate, 0.35, 0.6, true) },
+    {
+      label: "P95 出稿",
+      value: typeof metrics.p95LatencyMs === "number" ? `${(metrics.p95LatencyMs / 1000).toFixed(1)}s` : "—",
+      cls: tone(metrics.p95LatencyMs, 60000, 120000, true)
+    },
+    { label: "引用覆盖率", value: pct(metrics.kbCoverage), cls: tone(metrics.kbCoverage, 0.7, 0.4) },
+    { label: "事实拦截", value: String(metrics.factBlocks), cls: metrics.factBlocks > 3 ? "is-bad" : "" }
+  ];
+  box.innerHTML = cards
+    .map((card) => `<div class="ar-metric ${card.cls}" title="最近 ${metrics.days} 天 · 样本 ${metrics.sampleSize} 条"><b>${card.value}</b><span>${card.label}</span></div>`)
+    .join("");
+}
+
 function renderSettings(settings: Settings) {
   const set = (id: string, value: string) => {
     const el = qs<HTMLInputElement | HTMLTextAreaElement>(id);
@@ -218,6 +307,7 @@ function renderSettings(settings: Settings) {
   set("#arLimit", String(settings.dailyLimit));
   set("#arMaxChars", String(settings.maxChars));
   set("#arStyleMin", String(settings.minStyleScore));
+  set("#arAlertAfter", String(settings.alertAfterMinutes ?? 5));
   set("#arSignature", settings.signature);
   set("#arKeywords", settings.escalateKeywords.join(", "));
   set("#arModel", settings.model);
@@ -267,6 +357,12 @@ function renderEntries(entries: Entry[]) {
       const styleTag = typeof entry.styleScore === "number"
         ? `<span class="ar-tag ${entry.styleScore >= 75 ? "" : "is-warn"}" title="${escapeHtml((entry.styleIssues || []).join("；"))}">风格 ${entry.styleScore}</span>`
         : "";
+      const factTag = entry.factIssues?.length
+        ? `<span class="ar-tag ${entry.status === "stopped" ? "stopped" : "is-warn"}" title="${escapeHtml(entry.factIssues.join("；"))}">事实 ${entry.factIssues.length}</span>`
+        : "";
+      const intentTag = entry.intents?.length
+        ? `<span class="ar-tag" title="本轮意图">${escapeHtml(entry.intents.slice(0, 2).join(" / "))}</span>`
+        : "";
       const bubbles = entry.replyText ? entry.replyText.split(/\n+/).filter(Boolean) : [];
       const actions =
         entry.status === "draft"
@@ -281,6 +377,8 @@ function renderEntries(entries: Entry[]) {
           <span class="ar-tag ${entry.status}">${STATUS_TEXT[entry.status]}</span>
           ${entry.model ? `<span class="ar-tag">${escapeHtml(entry.model)}</span>` : ""}
           ${styleTag}
+          ${factTag}
+          ${intentTag}
           ${entry.kbUsed?.length ? `<span class="ar-tag" title="${escapeHtml(entry.kbUsed.map((k) => `${k.title}${k.kbName ? ` · ${k.kbName}` : ""}`).join("；"))}">引用 ${entry.kbUsed.length} 条</span>` : ""}
           <time>${escapeHtml(clock(entry.at))}</time>
         </div>
@@ -407,6 +505,8 @@ function render() {
   if (!state) return;
   renderHeader(state.settings);
   renderChips(state);
+  renderAlerts(state.alerts);
+  renderMetrics(state.metrics);
   renderSettings(state.settings);
   renderPending(state.pending);
   fillKbWho(state.pending);
@@ -453,6 +553,7 @@ async function saveSettings() {
     dailyLimit: Number(qs<HTMLInputElement>("#arLimit")?.value || 40),
     maxChars: Number(qs<HTMLInputElement>("#arMaxChars")?.value || 480),
     minStyleScore: Number(qs<HTMLInputElement>("#arStyleMin")?.value || 75),
+    alertAfterMinutes: Number(qs<HTMLInputElement>("#arAlertAfter")?.value || 5),
     activeHoursStart: Number(qs<HTMLSelectElement>("#arStart")?.value || 8),
     activeHoursEnd: Number(qs<HTMLSelectElement>("#arEnd")?.value || 22),
     signature: qs<HTMLInputElement>("#arSignature")?.value.trim() || "",

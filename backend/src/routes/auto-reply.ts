@@ -14,6 +14,7 @@ import { getStore } from "../store.js";
 import {
   AUTO_REPLY_DEFAULTS,
   autoReplyChannel,
+  autoReplyMetrics,
   canAccessCustomer,
   autoReplyIntelligence,
   dismissAutoReplyDraft,
@@ -23,6 +24,7 @@ import {
   knowledgeRecommendationForCustomer,
   loadAutoReplySettings,
   messageClock,
+  refreshAlerts,
   saveAutoReplySettings,
   scheduleAutoReply,
   sendAutoReplyDraft
@@ -43,7 +45,8 @@ const settingsSchema = z.object({
   signature: z.string().max(120).optional(),
   model: z.string().trim().max(120).optional(),
   styleGuard: z.boolean().optional(),
-  minStyleScore: z.coerce.number().int().min(0).max(100).optional()
+  minStyleScore: z.coerce.number().int().min(0).max(100).optional(),
+  alertAfterMinutes: z.coerce.number().int().min(1).max(240).optional()
 });
 
 export function registerAutoReplyRoutes(app: Express) {
@@ -101,6 +104,9 @@ export function registerAutoReplyRoutes(app: Express) {
       pendingCustomers: pending.length
     };
 
+    // 告警按当前状态实时算，不依赖后台定时器：页面一打开就能看到「通道断了 / 客户等太久 / 停发了」
+    const alertState = await refreshAlerts(user);
+
     res.json({
       ok: true,
       settings,
@@ -110,8 +116,22 @@ export function registerAutoReplyRoutes(app: Express) {
       stats,
       entries,
       pending,
-      style: kevinsaleInfo()
+      style: kevinsaleInfo(),
+      alerts: alertState.open,
+      metrics: await autoReplyMetrics(user, 30)
     });
+  }));
+
+  /** 告警：当前开着的 + 最近恢复的。页面的红色横幅就吃这个 */
+  app.get("/api/auto-reply/alerts", requireAuth, asyncRoute(async (req, res) => {
+    const result = await refreshAlerts(req.user!);
+    res.json({ ok: true, ...result });
+  }));
+
+  /** 七个进步指标：一次通过率 / 风格均分 / 自动发送占比 / 转人率 / P95 / 引用覆盖 / 事实拦截 */
+  app.get("/api/auto-reply/metrics", requireAuth, asyncRoute(async (req, res) => {
+    const days = Math.min(365, Math.max(1, Number(req.query.days || 30)));
+    res.json({ ok: true, ...(await autoReplyMetrics(req.user!, days)) });
   }));
 
   app.put("/api/auto-reply/settings", requireAuth, asyncRoute(async (req, res) => {
