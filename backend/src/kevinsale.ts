@@ -34,9 +34,11 @@ export function kevinsaleInfo() {
 
 /** 客户这句话属于哪类诉求。顺序即优先级。 */
 const INTENTS: Array<{ key: string; words: string[] }> = [
-  { key: "complaint", words: ["refund", "broken", "not working", "quality", "warranty", "退货", "故障", "质量", "保修", "投诉"] },
+  // 投诉判定看「他受了什么委屈」，不看「提到了哪个名词」：
+  // 客户问「怎么防止 quality problems」是在问工艺，不是投诉（实测误报过一次）。
+  { key: "complaint", words: ["refund", "broken", "not working", "poor quality", "bad quality", "quality issue", "quality problem with", "warranty claim", "no response", "lack of response", "not responding", "no reply", "nobody reply", "still waiting", "wrong item", "damaged", "faulty", "退货", "故障", "投诉", "没人回", "没有回复", "已经等"] },
   { key: "agent", words: ["agent", "distributor", "dealer", "exclusive", "代理", "经销", "独家"] },
-  { key: "discount", words: ["discount", "cheaper", "best price", "lower", "too expensive", "便宜", "折扣", "降价", "贵"] },
+  { key: "discount", words: ["discount", "cheaper", "best price", "better price", "lower price", "too expensive", "more expensive", "higher than a", "higher than the local", "higher than our", "reduce the price", "over budget", "便宜", "折扣", "降价", "贵"] },
   { key: "price", words: ["price", "quote", "quotation", "cost", "how much", "usd", "fob", "价格", "多少钱", "报价"] },
   { key: "payment", words: ["payment", "swift", "t/t", "l/c", "deposit", "invoice", "pi", "付款", "定金", "合同"] },
   { key: "shipping", words: ["delivery", "lead time", "ship", "dhl", "freight", "交期", "运费", "发货"] },
@@ -91,7 +93,7 @@ export const INTENT_POLICY: Record<string, { label: string; rule: string; forced
     forcedHuman: true
   },
   agent: { label: "代理/经销", rule: "问清市场和渠道，不承诺独家，只说 i will check with my manager" },
-  discount: { label: "压价", rule: "不松口、不报新价，先问订单量和规格，最多说 i will check what i can do" },
+  discount: { label: "压价", rule: "先一句 get that 认下差价，但不报新价、不评价对手；把话题拉回配置与使用寿命，问订单量和规格，最多说 i will check what i can do" },
   price: { label: "问价", rule: "不写任何具体数字，问清型号和用途，说让销售出正式报价" },
   payment: { label: "付款/合同", rule: "只确认收到，不承诺账期，细节交人工" },
   shipping: { label: "交期/发货", rule: "不承诺天数或日期，说确认排产后回你" },

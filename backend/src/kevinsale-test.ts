@@ -74,6 +74,11 @@ check("6 条气泡不扣分", () => six.score === 100);
 check("拆气泡最多 8 条", () => splitBubbles(Array.from({ length: 12 }, (_, i) => `line ${i}`).join("\n")).length === 8);
 check("拆气泡去掉空行", () => splitBubbles("a\n\n\nb").length === 2);
 
+check("投诉：lack of response 判为投诉", () => detectIntents("I really don't understand this lack of response").includes("complaint"));
+check("投诉：quality problems 不再误判投诉", () => !detectIntents("how to prevent quality problems at paint application").includes("complaint"));
+check("投诉：refund 仍是投诉", () => detectIntents("we need a refund, the sensor is not working").includes("complaint"));
+check("压价：higher than supplier 判为压价", () => detectIntents("your price is 30% higher than a local supplier, can you do better").includes("discount"));
+
 const info = kevinsaleInfo();
 check("风格库版本与语料已装载", () => (info.version === "1.0.0" && info.techniques === 17 && info.outbound > 100));
 

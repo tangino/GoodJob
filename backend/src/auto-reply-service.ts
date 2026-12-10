@@ -547,8 +547,30 @@ export function inboundContext(msgs: WhatsAppMessage[], turns = 4): string {
 
 /** 客户库里混着诈骗/系统通知类消息（「您的账户异地登录」），它们不含产品信息，不能算知识缺口。 */
 export function looksLikeSpam(text: string): boolean {
-  const hits = String(text || "").match(/(账户|账号|登录|隐私|验证码|中奖|点击|冻结|解冻|异常行为|重置密码|安全提示)/g);
+  // 诈骗消息的固定套路：拿「帐号/账号」说事 + 要你点链接验证/申诉。
+  // 只数关键词会漏：真实样本写的是「帐号」（不是账号）、「安全中心提示」（不是安全提示），
+  // 所以先做异体字归一，再要求「账号 + 一个动作词」同时出现。
+  const normalized = String(text || "").replace(/帐/g, "账");
+  const account = /(账号|账户|社交功能|WhatsApp\s*(账户|安全|验证))/i.test(normalized);
+  const action = /(验证|申诉|解封|冻结|解冻|永久封|封禁|高风险|异常|违规|点击|链接|泄露|重置密码)/.test(normalized);
+  if (account && action) return true;
+  const hits = normalized.match(/(账户|账号|登录|隐私|验证码|中奖|点击|冻结|解冻|异常行为|重置密码|安全提示)/g);
   return Boolean(hits && hits.length >= 2);
+}
+
+/**
+ * 收尾致谢：客户只回了 ok / thanks / 谢谢，没有问任何问题。
+ *
+ * 为什么单独判：这类消息回一句「好的」没价值，回一串追问更像机器人。
+ * 但必须排除「ok, but what is the price」这种带着问题的 ok，否则会把真需求一起丢掉。
+ */
+export function isClosingMessage(text: string): boolean {
+  const raw = String(text || "").trim();
+  if (!raw || raw.length > 30) return false;
+  if (/[?¿?]|\b(price|quote|quotation|cost|how|what|when|where|which|why|spec|moq|lead time|delivery|discount)\b|报价|价格|多少|怎么|什么|能不能/i.test(raw)) {
+    return false;
+  }
+  return /^(ok|okay|okie|alright|all right|noted|got it|received|sure|great|perfect|fine|nice|good|thanks|thank you|thx|ty|see you)\b|^(好的|好|行|可以|收到|谢谢|多谢|嗯|ok)/i.test(raw);
 }
 
 export function extractSignals(text: string): { models: string[]; words: string[] } {
@@ -879,8 +901,10 @@ export function guessLanguage(text: string): string {
   const cleaned = String(text || "").replace(/\[[^\]]{0,20}\]/g, " ").trim();
   if (!cleaned) return "英语（或客户上一句用的语言）";
   if (/[\u0400-\u04ff]/.test(cleaned)) return "俄语";
-  if (/[ãõç]|ção|não|você/i.test(cleaned)) return "葡萄牙语";
-  if (/[ñ¿¡]|gracias|precio|medidor|humedad/i.test(cleaned)) return "西班牙语";
+  // 葡语和西语共用 medidor / umidade 这类词，必须用各自独有的词分开：
+  // 「medidor em linha」只有 em linha 是葡语，按西语判会让巴西客户收到西语回复。
+  if (/[ãõç]|ção|não|você|em linha|umidade|preço|orçamento|obrigad/i.test(cleaned)) return "葡萄牙语";
+  if (/[ñ¿¡]|gracias|precio|medidor|humedad|en línea|cotización/i.test(cleaned)) return "西班牙语";
   if (/[\u4e00-\u9fa5]/.test(cleaned)) return "中文";
   return "英语（或客户上一句用的语言）";
 }
@@ -1118,6 +1142,11 @@ export async function evaluateCustomer(user: SessionUser, customerId: string, op
   };
 
   if (!inboundText) return reject("客户只发了附件，没有文字，留给人工");
+  // 诈骗/系统通知（WhatsApp 安全中心、异地登录、账号冻结）不是客户诉求，
+  // 回一句反而是帮骗子确认号码活着。这类整条跳过，不占模型额度。
+  if (looksLikeSpam(inboundText)) return reject("疑似诈骗/系统通知，不回复");
+  // 客户只回一句 ok / thanks / 谢谢：这是收尾，不是提问。再追一串问题很像机器人。
+  if (isClosingMessage(inboundText)) return reject("客户只是收尾致谢，不追问");
   if (!options.manual && !inActiveHours(settings)) return reject(`不在活跃时段（${settings.activeHoursStart}:00–${settings.activeHoursEnd}:00）`);
   if (!options.manual && (await sentTodayCount(user.id)) >= settings.dailyLimit) return reject(`已达今日自动回复上限 ${settings.dailyLimit} 条`);
   if (!options.manual && settings.minIntervalMinutes > 0) {
@@ -1153,7 +1182,10 @@ export async function evaluateCustomer(user: SessionUser, customerId: string, op
   let intents: string[] = [];
   let facts: FactViolation[] = [];
   let rewritten = false;
-  if (!escalation) {
+  // 草稿模式下，即使触发「转人工」（问价/合同/投诉），也要出一版稿：
+  // 人工要的是「改一句就能发」，不是「从空白开始写」。真发（auto 模式）仍然不出。
+  const draftEvenIfEscalated = Boolean(options.draftOnly) || settings.mode === "draft";
+  if (!escalation || draftEvenIfEscalated) {
     try {
       // 型号白名单来自库内已发布条目：回复里出现库外型号就是编的
       const knownModels = await knownModelsFor(user);

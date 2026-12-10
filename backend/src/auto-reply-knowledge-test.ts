@@ -13,6 +13,7 @@ import {
   extractSignals,
   guessLanguage,
   inboundContext,
+  isClosingMessage,
   isPlaceholderMessage,
   looksLikeModel,
   looksLikeSpam
@@ -98,6 +99,20 @@ check("[图片] + 英文混排不判中文", () => guessLanguage("[图片] Like 
 check("英文正文判成英语", () => guessLanguage("Like baby food, flakes") === "英语（或客户上一句用的语言）");
 check("西语问价判成西班牙语", () => guessLanguage("¿Cuál es el precio del medidor?") === "西班牙语");
 check("中文仍判成中文", () => guessLanguage("这个多少钱") === "中文");
+check("葡语 medidor em linha 不判成西语", () => guessLanguage("Medidor em linha") === "葡萄牙语");
+check("葡语 umidade 判成葡萄牙语", () => guessLanguage("preciso medir umidade") === "葡萄牙语");
+check("西语 medidor de humedad 仍是西班牙语", () => guessLanguage("medidor de humedad en línea") === "西班牙语");
+
+check("收尾：Ok, thanks 判为收尾", () => isClosingMessage("Ok, thanks") === true);
+check("收尾：thanks Bro 判为收尾", () => isClosingMessage("thanks Bro") === true);
+check("收尾：ok thank you 判为收尾", () => isClosingMessage("ok thank you") === true);
+check("收尾：带问题的 ok 不算收尾", () => isClosingMessage("ok, but what is the price?") === false);
+check("收尾：Hi 不算收尾", () => isClosingMessage("Hi") === false);
+check("收尾：长句致谢带新需求不算收尾", () => isClosingMessage("thanks, please send the manual to my email") === false);
+
+check("诈骗消息被识别", () => looksLikeSpam("WhatsApp安全中心提示：由于您的账号长期使用VPN导致账号异常，请点击链接验证") === true);
+check("诈骗消息：异体字「帐号」也要识别", () => looksLikeSpam("[附件] WhatsApp安全中心提示：由于您的帐号长期使用【VPN网路IP跳转频繁】导致您的帐号出现异常，请在 24 小时内点击链接验证") === true);
+check("正常询价不当成诈骗", () => looksLikeSpam("please quote IM2000, we need 2 units, can you verify the accuracy") === false);
 
 const failed = checks.filter((row) => !row.ok);
 for (const row of checks) console.log(`${row.ok ? "✓" : "✗"} ${row.name}${row.ok ? "" : ` —— ${row.detail || ""}`}`);
