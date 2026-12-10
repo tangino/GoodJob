@@ -9,6 +9,7 @@ import type { Express } from "express";
 import { z } from "zod";
 import { requireAuth } from "../auth.js";
 import { asyncRoute } from "../server-core.js";
+import { kevinsaleInfo } from "../kevinsale.js";
 import { getStore } from "../store.js";
 import {
   AUTO_REPLY_DEFAULTS,
@@ -18,6 +19,8 @@ import {
   dismissAutoReplyDraft,
   evaluateCustomer,
   listAutoReplyEntries,
+  knowledgeGapReport,
+  knowledgeRecommendationForCustomer,
   loadAutoReplySettings,
   messageClock,
   saveAutoReplySettings,
@@ -38,7 +41,9 @@ const settingsSchema = z.object({
   escalatePrice: z.boolean().optional(),
   maxChars: z.coerce.number().int().min(80).max(2000).optional(),
   signature: z.string().max(120).optional(),
-  model: z.string().trim().max(120).optional()
+  model: z.string().trim().max(120).optional(),
+  styleGuard: z.boolean().optional(),
+  minStyleScore: z.coerce.number().int().min(0).max(100).optional()
 });
 
 export function registerAutoReplyRoutes(app: Express) {
@@ -104,7 +109,8 @@ export function registerAutoReplyRoutes(app: Express) {
       channel,
       stats,
       entries,
-      pending
+      pending,
+      style: kevinsaleInfo()
     });
   }));
 
@@ -161,6 +167,47 @@ export function registerAutoReplyRoutes(app: Express) {
       return;
     }
     res.json({ ok: true, entry });
+  }));
+
+  /**
+   * 知识库推荐：这条消息该引用哪几条、客户问到的点在库里有没有。
+   * 不传 customerId 就挑「等回复列表里的第一条」，界面默认就点开有人等的那个。
+   */
+  app.get("/api/auto-reply/knowledge", requireAuth, asyncRoute(async (req, res) => {
+    const user = req.user!;
+    let customerId = String(req.query.customerId || "");
+    if (!customerId) {
+      const store = getStore();
+      const clock = messageClock(store.whatsappMessages);
+      const waiting = store.customers.find((customer) => {
+        if (!canAccessCustomer(user, customer)) return false;
+        const msgs = store.whatsappMessages
+          .filter((m) => m.customerId === customer.id && String(m.content || "").trim())
+          .sort((a, b) => Date.parse(a.createdAt || "") - Date.parse(b.createdAt || ""));
+        const lastInbound = [...msgs].reverse().find((m) => m.direction === "inbound");
+        if (!lastInbound) return false;
+        const lastOutbound = [...msgs].reverse().find((m) => m.direction === "outbound");
+        if (lastOutbound && Date.parse(lastOutbound.createdAt || "") > Date.parse(lastInbound.createdAt || "")) return false;
+        return clock.nowMs - Date.parse(lastInbound.createdAt || "") <= 6 * 60 * 60 * 1000;
+      });
+      customerId = waiting?.id || "";
+    }
+    if (!customerId) {
+      res.json({ ok: true, customerId: "", customerName: "", inboundText: "", matches: [], coverage: null, librarySize: 0, message: "现在没有等回复的客户" });
+      return;
+    }
+    const result = await knowledgeRecommendationForCustomer(user, customerId, 6);
+    if (!result) {
+      res.status(404).json({ ok: false, message: "客户不存在、无权访问，或还没有收到过客户消息" });
+      return;
+    }
+    res.json({ ok: true, ...result });
+  }));
+
+  /** 缺口榜：客户真的问过、但库里答不上来的型号/话题 —— 「该补训练什么」的唯一依据 */
+  app.get("/api/auto-reply/knowledge/gaps", requireAuth, asyncRoute(async (req, res) => {
+    const report = await knowledgeGapReport(req.user!, 8);
+    res.json({ ok: true, ...report });
   }));
 
   app.post("/api/auto-reply/entries/:id/send", requireAuth, asyncRoute(async (req, res) => {

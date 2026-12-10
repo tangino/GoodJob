@@ -27,7 +27,7 @@
             .ar-chip.is-ok i{background:var(--green);}
             .ar-chip.is-warn i{background:var(--amber);}
             .ar-chip.is-bad i{background:var(--rose);}
-            .ar-grid{display:grid;grid-template-columns:320px minmax(0,1fr);gap:12px;min-height:0;flex:1;}
+            .ar-grid{display:grid;grid-template-columns:300px minmax(0,1fr) 330px;gap:12px;min-height:0;flex:1;}
             .ar-panel{display:flex;flex-direction:column;gap:10px;padding:14px;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow-xs);min-height:0;overflow:auto;}
             .ar-panel h3{display:flex;align-items:center;gap:8px;margin:0;font-size:12.5px;font-weight:700;color:var(--ink);}
             .ar-panel h3 em{font-style:normal;font-size:11px;font-weight:700;color:var(--brand);background:var(--brand-tint);border-radius:999px;padding:1px 7px;}
@@ -55,9 +55,27 @@
             .ar-reply{margin:6px 0 0;font-size:12px;color:var(--text);line-height:1.6;white-space:pre-wrap;}
             .ar-note{margin:6px 0 0;font-size:11.5px;color:var(--amber);line-height:1.5;}
             .ar-note.is-bad{color:var(--rose);}
+            .ar-tag.is-warn{color:var(--amber);border-color:#fde68a;background:var(--amber-tint);}
+            .ar-bubbles{display:flex;flex-direction:column;gap:4px;margin-top:6px;}
+            .ar-bubbles .ar-reply{margin:0;background:var(--surface-2,#f6f6f4);border:1px solid var(--line);border-radius:10px;padding:5px 9px;max-width:88%;}
             .ar-item-actions{display:flex;gap:6px;margin-top:8px;}
             .ar-empty{padding:16px;border:1px dashed var(--line);border-radius:10px;text-align:center;font-size:12px;color:var(--muted);}
             .ar-toggle{font-size:11.5px;color:var(--brand);background:none;border:none;cursor:pointer;padding:0;}
+            /* 知识库推荐：推荐条目按「为什么推荐」写，不按分数排序就完了 */
+            .ar-kb .ar-item{background:var(--surface);}
+            .ar-match{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px;}
+            .ar-chip-sm{font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:999px;background:var(--brand-tint);color:var(--brand);}
+            .ar-snippet{margin:6px 0 0;font-size:11.5px;color:var(--text);line-height:1.55;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;cursor:pointer;}
+            .ar-snippet.is-open{display:block;-webkit-line-clamp:unset;}
+            .ar-gap{display:flex;align-items:center;gap:7px;padding:7px 9px;border:1px solid var(--line);border-radius:9px;background:var(--surface-2);}
+            .ar-gap b{font-size:12px;color:var(--ink);}
+            .ar-gap span{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+            .ar-gap em{margin-left:auto;font-style:normal;font-size:10.5px;font-weight:700;color:var(--brand);background:var(--brand-tint);border-radius:999px;padding:1px 6px;}
+            .ar-cover{margin:6px 0 0;font-size:11.5px;line-height:1.55;color:var(--muted);}
+            .ar-cover.is-good{color:var(--green);}
+            .ar-cover.is-thin{color:var(--amber);}
+            .ar-cover.is-none{color:var(--rose);}
+            @media (max-width:1500px){.ar-grid{grid-template-columns:280px minmax(0,1fr);}.ar-kb{grid-column:1/-1;max-height:460px;}}
             @media (max-width:1180px){.ar-grid{grid-template-columns:1fr;}.ar-shell{height:auto;}}
           </style>
           <div class="ar-shell">
@@ -84,6 +102,7 @@
               <div class="ar-chip" id="arChipIntel"><i></i><span>模型：检查中…</span></div>
               <div class="ar-chip" id="arChipChannel"><i></i><span>通道：检查中…</span></div>
               <div class="ar-chip" id="arChipStats"><i></i><span>今日：—</span></div>
+              <div class="ar-chip" id="arChipStyle"><i></i><span>风格库：检查中…</span></div>
             </div>
 
             <div class="ar-grid">
@@ -116,13 +135,23 @@
                       <input type="number" id="arLimit" min="1" max="500" />
                     </div>
                     <div class="ar-field">
-                      <label for="arMaxChars">回复长度上限</label>
+                      <label for="arMaxChars">硬上限（风格规则优先）</label>
                       <input type="number" id="arMaxChars" min="80" max="2000" step="20" />
                     </div>
                   </div>
+                  <div class="ar-row">
+                    <div class="ar-field">
+                      <label for="arStyleMin">风格分下限</label>
+                      <input type="number" id="arStyleMin" min="0" max="100" step="5" />
+                    </div>
+                    <div class="ar-field">
+                      <label for="arStyleHint">风格自检</label>
+                      <input type="text" id="arStyleHint" value="低于下限不发，落草稿" readonly />
+                    </div>
+                  </div>
                   <div class="ar-field">
-                    <label for="arSignature">落款（可空）</label>
-                    <input type="text" id="arSignature" maxlength="120" placeholder="如：Kevin · Longtec Instruments" />
+                    <label for="arSignature">落款（仅关闭风格自检时用）</label>
+                    <input type="text" id="arSignature" maxlength="120" placeholder="他不写落款，留空最像" />
                   </div>
                   <div class="ar-field">
                     <label for="arKeywords">转人工关键词（逗号分隔）</label>
@@ -143,6 +172,20 @@
                 <ul class="ar-list" id="arPendingList"></ul>
                 <h3>回复记录</h3>
                 <ul class="ar-list" id="arLogList"></ul>
+              </section>
+
+              <section class="ar-panel ar-kb">
+                <h3>知识库推荐 <em id="arKbCount">0</em></h3>
+                <div class="ar-field">
+                  <label for="arKbWho">看哪个客户的会话</label>
+                  <select id="arKbWho"></select>
+                </div>
+                <p class="ar-quote" id="arKbInbound">选一个客户，看这条消息该引用哪几条资料。</p>
+                <p class="ar-cover" id="arKbCoverage"></p>
+                <ul class="ar-list" id="arKbList"></ul>
+                <h3>缺什么 <em id="arGapCount">0</em> <button type="button" class="ar-toggle" id="arGapBtn">重算</button></h3>
+                <p class="ar-quote" id="arGapNote"></p>
+                <ul class="ar-list" id="arGapList"></ul>
               </section>
             </div>
           </div>

@@ -17,6 +17,17 @@ import { randomBytes } from "node:crypto";
 import { callAiModelResilient, extractJsonObject } from "./ai-model-runtime.js";
 import { readJsonSetting, writeJsonSetting } from "./json-settings.js";
 import { getKbTrainingRepository } from "./kb-training/kb-training-repository.js";
+import {
+  KEVINSALE_CORPUS,
+  KEVINSALE_TECHNIQUES,
+  KEVINSALE_VERSION,
+  buildKevinsalePrompt,
+  detectIntents,
+  lintKevinsaleReply,
+  splitBubbles,
+  styleRepairNote,
+  type StyleVerdict
+} from "./kevinsale.js";
 import { getStore } from "./store.js";
 import { whatsappWebManager } from "./whatsapp-service.js";
 import type { AiModelConfig, Customer, SessionUser, WhatsAppMessage } from "./types.js";
@@ -45,6 +56,10 @@ export interface AutoReplySettings {
   signature: string;
   /** 指定模型（id / name / model 串），空 = 按「AI 模型配置」顺序挑 */
   model: string;
+  /** 是否用 kevinsale 风格库出稿 + 打分（关掉就退回中性提示词，不建议） */
+  styleGuard: boolean;
+  /** 风格分下限：低于它不许直接发，落成草稿；默认 75 */
+  minStyleScore: number;
 }
 
 export type AutoReplyStatus = "sent" | "draft" | "skipped" | "stopped" | "failed";
@@ -63,7 +78,15 @@ export interface AutoReplyEntry {
   model: string;
   confidence: number;
   latencyMs: number;
-  /** 发送后的 WhatsApp 消息 id */
+  /** kevinsale 风格分（0–100），模型没出稿时为空 */
+  styleScore?: number;
+  /** 风格问题摘要（最多 6 条），界面直接展示 */
+  styleIssues?: string[];
+  /** 这次用的技巧（便于回溯「为什么这么回」） */
+  styleIntents?: string[];
+  /** 这次引用的库内资料（标题 + 来源库），界面上能看见「它是照哪份资料回的」 */
+  kbUsed?: Array<{ title: string; kbName: string; score: number }>;
+  /** 发送后的 WhatsApp 消息 id（多条气泡时用逗号连接） */
   waMessageId: string;
   at: string;
 }
@@ -81,7 +104,9 @@ export const AUTO_REPLY_DEFAULTS: AutoReplySettings = {
   escalatePrice: true,
   maxChars: 480,
   signature: "",
-  model: ""
+  model: "",
+  styleGuard: true,
+  minStyleScore: 75
 };
 
 export const AUTO_REPLY_LOG_LIMIT = 60;
@@ -113,7 +138,9 @@ export async function loadAutoReplySettings(userId: string): Promise<AutoReplySe
       : AUTO_REPLY_DEFAULTS.escalateKeywords,
     escalatePrice: saved.escalatePrice === undefined ? AUTO_REPLY_DEFAULTS.escalatePrice : Boolean(saved.escalatePrice),
     signature: String(saved.signature || "").slice(0, 120),
-    model: String(saved.model || "")
+    model: String(saved.model || ""),
+    styleGuard: saved.styleGuard === undefined ? AUTO_REPLY_DEFAULTS.styleGuard : Boolean(saved.styleGuard),
+    minStyleScore: clamp(Number(saved.minStyleScore ?? AUTO_REPLY_DEFAULTS.minStyleScore), 0, 100)
   };
 }
 
@@ -234,6 +261,9 @@ interface KbHit {
   title: string;
   snippet: string;
   score: number;
+  /** 来自哪个库（知识资产没有库名，留空） */
+  kbName?: string;
+  kind?: string;
 }
 
 /** 毫秒级检索：标题 / 标签 / 摘要命中关键词即可，够给模型当「可引用的事实」。 */
@@ -271,23 +301,47 @@ function matchKnowledge(query: string, limit = 3): KbHit[] {
  *
  * 按用户启用清单拉取并缓存 5 分钟：一条客户消息不值得为此连打三次库。
  */
-const KB_FACT_CACHE = new Map<string, { at: number; facts: Array<{ q: string; a: string; tags: string }> }>();
+interface TrainedFact {
+  q: string;
+  a: string;
+  tags: string;
+  /** 来自哪个知识库（推荐面板要显示，业务员才知道能引用谁家的资料） */
+  kbName: string;
+  kind: string;
+  confidence: number;
+}
+
+const KB_FACT_CACHE = new Map<string, { at: number; facts: TrainedFact[] }>();
 const KB_FACT_TTL = 5 * 60_000;
 
-async function trainedFacts(user: SessionUser): Promise<Array<{ q: string; a: string; tags: string }>> {
+async function trainedFacts(user: SessionUser): Promise<TrainedFact[]> {
   const cached = KB_FACT_CACHE.get(user.id);
   if (cached && Date.now() - cached.at < KB_FACT_TTL) return cached.facts;
   const repository = getKbTrainingRepository();
   if (!repository) return cached?.facts || [];
-  const facts: Array<{ q: string; a: string; tags: string }> = [];
+  const facts: TrainedFact[] = [];
   try {
     const kbIds = await repository.listEnabledKnowledgeBaseIds(user.id);
+    // 库名一次拿全：每条事实都去查一次库名，等于给推荐面板加 400 次查询
+    const names = new Map<string, string>();
+    try {
+      for (const kb of await repository.listKnowledgeBases(user.teamId, user.id)) names.set(kb.id, kb.name);
+    } catch {
+      // 拿不到名字不影响检索，退化成「未命名库」
+    }
     for (const kbId of kbIds) {
       const rows = await repository.listPublishedCandidatesByKnowledgeBase(user.teamId, kbId, 500);
       for (const row of rows) {
         if (row.kind === "forbidden") continue;
         if (!row.answer) continue;
-        facts.push({ q: row.question || "", a: row.answer, tags: (row.tags || []).join(" ") });
+        facts.push({
+          q: row.question || "",
+          a: row.answer,
+          tags: (row.tags || []).join(" "),
+          kbName: names.get(kbId) || "未命名知识库",
+          kind: row.kind,
+          confidence: Number(row.confidence || 0)
+        });
       }
     }
   } catch (error) {
@@ -306,10 +360,14 @@ const KB_STOPWORDS = new Set([
   "shall", "may", "might", "must", "been", "being", "one", "two", "use", "used", "using", "need", "needs", "want",
   "like", "just", "also", "very", "more", "most", "much", "many", "some", "such", "only", "over", "under", "after",
   "before", "between", "during", "because", "while", "please", "thanks", "thank", "hello", "dear", "kind", "regards",
-  "是否", "有没有", "可以", "什么", "怎么", "多少", "需要", "我们", "你们", "他们", "这个", "那个", "请问", "一下"
+  "是否", "有没有", "可以", "什么", "怎么", "多少", "需要", "我们", "你们", "他们", "这个", "那个", "请问", "一下",
+  // 客户在称呼业务员，不是知识点：不排掉的话缺口榜会排出一堆「kevin」
+  "kevin", "sir", "madam", "mr", "mrs", "ms", "bro", "brother", "friend", "colleague", "manager", "engineer",
+  "sales", "team", "guys", "morning", "evening", "afternoon", "message", "email", "mail", "call", "today",
+  "tomorrow", "weekend", "again", "already", "still", "really", "maybe", "perhaps", "sure", "okay", "yeah"
 ]);
 
-function pickTrainedFacts(facts: Array<{ q: string; a: string; tags: string }>, text: string, limit: number): KbHit[] {
+function pickTrainedFacts(facts: TrainedFact[], text: string, limit: number): KbHit[] {
   const tokens = Array.from(
     new Set(
       text
@@ -346,7 +404,13 @@ function pickTrainedFacts(facts: Array<{ q: string; a: string; tags: string }>, 
     const key = fact.a.slice(0, 80);
     if (seen.has(key)) continue;
     seen.add(key);
-    hits.push({ title: fact.q || "产品资料", snippet: fact.a.replace(/\s+/g, " ").slice(0, 280), score });
+    hits.push({
+      title: fact.q || "产品资料",
+      snippet: fact.a.replace(/\s+/g, " ").slice(0, 280),
+      score,
+      kbName: fact.kbName,
+      kind: fact.kind
+    });
     if (hits.length >= limit) break;
   }
   return hits;
@@ -356,6 +420,374 @@ async function matchKnowledgeFor(user: SessionUser, query: string, limit = 5): P
   const assets = matchKnowledge(query, 3);
   const trained = pickTrainedFacts(await trainedFacts(user), query, limit);
   return [...trained, ...assets].sort((a, b) => b.score - a.score).slice(0, limit);
+}
+
+/* -------------------------------------------------------------- 知识库推荐 */
+
+/**
+ * 「知识库推荐」要回答两个问题，缺一个就没用：
+ *   1. 这条消息该引用哪几条库内资料 —— 要带原因（命中了哪个型号/哪句话），不是丢一个分数；
+ *   2. 客户问到的东西库里到底有没有 —— 没有就明说，让业务员去补训练，而不是让模型硬编。
+ *
+ * 这里只读不写：推荐给人看，补库是「知识库训练」那边的事。
+ */
+export interface KbRecommendation {
+  title: string;
+  snippet: string;
+  score: number;
+  /** qa=问答 / snippet=原文片段 / policy=商务口径 / asset=知识资产 */
+  kind: string;
+  kbName: string;
+  /** 命中的词或型号，界面直接显示成小标签 */
+  matched: string[];
+}
+
+export interface KbCoverage {
+  level: "good" | "thin" | "none";
+  /** 从客户原话里提出来的实义信号（型号在前） */
+  signals: string[];
+  covered: string[];
+  missing: string[];
+  /** 客户点了名、但库里一条都没有的型号：这种必须明说，别拿同品类的参数硬套 */
+  unmatchedModels: string[];
+  note: string;
+}
+
+export interface KbRecommendationResult {
+  customerId: string;
+  customerName: string;
+  inboundText: string;
+  matches: KbRecommendation[];
+  coverage: KbCoverage;
+  /** 当前账号启用的库里一共多少条可用事实：推荐为空时，能分清「没命中」还是「库是空的」 */
+  librarySize: number;
+}
+
+/** 型号写法：im2000b / rf5000 / uni900a3 / tr700-d0g / tvb-5。字母在前，避免把 12-16% 当型号。 */
+const MODEL_PATTERN = /(?<![a-z0-9])[a-z]{1,8}-?\d{1,4}[a-z0-9-]{0,4}(?![a-z0-9])/g;
+
+/** 地址/编号里长得很像型号的东西（Plot A-26、Street-2、No-12、P.O 12345）。 */
+const ADDRESS_CONTEXT = /(plot|street|st\.|road|rd\.|no\.|p\.?\s?o\.?\s?box|p\.o|block|unit|flat|floor|room|building|tower|zone|lot|apt|suite|door|section|avenue|ave\.|villa|shop|warehouse|bay|gate|port|km|post)\s*$/i;
+const NOT_MODEL_WORDS = new Set([
+  "street", "plot", "road", "floor", "room", "box", "unit", "block", "lot", "zone", "apt", "suite", "dock",
+  "gate", "section", "avenue", "villa", "shop", "port", "hall", "bay", "area", "phase", "item", "ref", "order",
+  "invoice", "po", "no", "tel", "fax", "ext", "qty", "pcs", "kg", "ton", "mt", "mm", "cm", "km", "hour", "day",
+  "week", "month", "year", "mail", "e-mail", "email", "www", "http", "https", "whatsapp", "mobile", "phone",
+  // 防护/认证等级写成 IP67 / ISO9001 / CE 也长得像型号，但它们不是产品型号
+  "ip", "iso", "ul", "ce", "en", "iec", "ansi", "gb", "jb", "din", "atex", "rohs", "emc", "fcc", "sgs"
+]);
+
+/**
+ * 这个 token 像不像产品型号。
+ *
+ * 最早只按「字母+数字」判断，结果缺口榜第一条是 `a-26`（客户地址 Plot A-26），
+ * 拿这个去指导补训练等于白干。这里按四条否决：数字位数、单个字母开头的短编号、
+ * 前面紧挨着地址词、本身就是常用词。
+ */
+export function looksLikeModel(token: string, lower: string, index: number): boolean {
+  const letters = (token.match(/[a-z]/g) || []).length;
+  const digits = (token.match(/\d/g) || []).length;
+  if (!letters || digits < 1 || digits > 4) return false;
+  if (letters === 1 && digits < 3) return false;
+  if (digits === 1 && letters >= 4) return false;
+  const head = (token.match(/^[a-z]+/) || [""])[0];
+  if (NOT_MODEL_WORDS.has(head)) return false;
+  return !ADDRESS_CONTEXT.test(lower.slice(Math.max(0, index - 18), index));
+}
+
+const PLACEHOLDER_PATTERN = /^\[(图片|视频|语音|文件|音频|PDF|照片|image|video|audio|document|sticker)\]/i;
+
+/** 客户只发了一张图 / 一个表情，不能当正文去检索。 */
+export function isPlaceholderMessage(text: string): boolean {
+  return PLACEHOLDER_PATTERN.test(String(text || "").trim());
+}
+
+/**
+ * 会话上下文：最近几条客户消息拼起来。
+ *
+ * 只看最后一条会误判 —— 客户常把话拆成「Flakes」「Like baby food」「0.5% accuracy」好几条，
+ * 最后一条可能只是回答上一个问题。推荐要按「这一轮他在问什么」来给。
+ */
+export function inboundContext(msgs: WhatsAppMessage[], turns = 4): string {
+  const inbounds = msgs
+    .filter((m) => m.direction === "inbound" && String(m.content || "").trim())
+    .filter((m) => !isPlaceholderMessage(String(m.contentTranslated || m.content || "")))
+    .slice(-turns);
+  return inbounds
+    .map((m) => String(m.contentTranslated || m.content || "").trim().slice(0, 240))
+    .join(" \n ");
+}
+
+/** 客户库里混着诈骗/系统通知类消息（「您的账户异地登录」），它们不含产品信息，不能算知识缺口。 */
+export function looksLikeSpam(text: string): boolean {
+  const hits = String(text || "").match(/(账户|账号|登录|隐私|验证码|中奖|点击|冻结|解冻|异常行为|重置密码|安全提示)/g);
+  return Boolean(hits && hits.length >= 2);
+}
+
+export function extractSignals(text: string): { models: string[]; words: string[] } {
+  const lower = String(text || "").toLowerCase();
+  const models = Array.from(lower.matchAll(MODEL_PATTERN))
+    .filter((m) => looksLikeModel(m[0], lower, m.index || 0))
+    .map((m) => m[0].replace(/\s+/g, ""))
+    .filter((m, i, arr) => arr.indexOf(m) === i)
+    .slice(0, 6);
+  const words = Array.from(new Set(lower.split(/[^a-z0-9\u4e00-\u9fa5]+/)))
+    .filter((w) => w.length >= 4 && !KB_STOPWORDS.has(w) && !/\d/.test(w))
+    .slice(0, 10);
+  return { models, words };
+}
+
+/**
+ * 词权重：越少见的词越能说明「这条资料就是这个问题的答案」。
+ *
+ * 直接按长度给分时，`accuracy`/`range` 这种到处都有的词会把 TR700 的参数页
+ * 顶到 IM2000 问询的最前面；`corn`/`flakes` 这种少见词反而沉底。
+ * 这里按「在多少条事实里出现过」反着给分：df 越大，权重越低。
+ */
+function wordWeights(facts: TrainedFact[], words: string[]): Map<string, number> {
+  const total = Math.max(1, facts.length);
+  const weights = new Map<string, number>();
+  for (const word of words) {
+    let df = 0;
+    for (const fact of facts) {
+      if (`${fact.q} ${fact.a} ${fact.tags}`.toLowerCase().includes(word)) df += 1;
+    }
+    const rarity = 1 - Math.min(1, df / total);
+    weights.set(word, rarity > 0.98 ? 6 : rarity > 0.95 ? 5 : rarity > 0.8 ? 4 : rarity > 0.4 ? 3 : 2);
+  }
+  return weights;
+}
+
+function scoreTrainedFact(
+  fact: TrainedFact,
+  models: string[],
+  words: string[],
+  weights: Map<string, number>
+): { score: number; matched: string[] } {
+  const hay = `${fact.q} ${fact.a} ${fact.tags}`.toLowerCase();
+  const matched: string[] = [];
+  let score = 0;
+  for (const model of models) {
+    if (hay.includes(model)) {
+      score += 12;
+      matched.push(model);
+      continue;
+    }
+    // 同系列型号：客户问 IM2000B，库里只有 IM2000。给一半多的分并标成「系列」，
+    // 让它排在同品类的其它型号前面 —— 但不能当成同一个型号，所以分数低于精确命中。
+    const family = model.replace(/[a-z]{1,2}$/, "");
+    if (family.length >= 4 && family !== model && hay.includes(family)) {
+      score += 8;
+      matched.push(`${family}（系列）`);
+    }
+  }
+  for (const word of words) {
+    if (!hay.includes(word)) continue;
+    score += weights.get(word) || 3;
+    // 型号已经把这条顶起来了，就别再挂一堆虚词当理由
+    if (matched.length < 4) matched.push(word);
+  }
+  return { score, matched };
+}
+
+/**
+ * 按客户原话推荐库内资料。
+ *
+ * 与出稿用的 matchKnowledgeFor 分开：那边要「够用就好」（5 条进提示词），
+ * 这边要「看得懂」（每条带来源、带命中理由、带去重后的完整答案）。
+ */
+export async function recommendKnowledge(
+  user: SessionUser,
+  text: string,
+  limit = 6
+): Promise<{ matches: KbRecommendation[]; coverage: KbCoverage; librarySize: number }> {
+  const facts = await trainedFacts(user);
+  const { models, words } = extractSignals(text);
+  const store = getStore();
+  const assetHays = (store.knowledgeAssets || []).map((asset) => {
+    const rec = asset as unknown as Record<string, unknown>;
+    const body = String(rec.summary || rec.content || rec.body || rec.notes || rec.salesUsageGuide || rec.productAdvantages || "");
+    return { title: String(asset.title || "知识库资料"), body, hay: `${asset.title || ""} ${(asset.tags || []).join(" ")} ${body}`.toLowerCase() };
+  });
+
+  const weights = wordWeights(facts, words);
+  const scored = facts
+    .map((fact) => ({ fact, ...scoreTrainedFact(fact, models, words, weights) }))
+    .filter((row) => row.score >= 3)
+    .sort((a, b) => b.score - a.score);
+
+  const seen = new Set<string>();
+  const matches: KbRecommendation[] = [];
+  for (const { fact, score, matched } of scored) {
+    const key = fact.a.replace(/\s+/g, " ").slice(0, 100);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    matches.push({
+      title: fact.q || fact.a.slice(0, 40),
+      snippet: fact.a.replace(/\s+/g, " ").slice(0, 400),
+      score,
+      kind: fact.kind,
+      kbName: fact.kbName,
+      matched
+    });
+    if (matches.length >= limit) break;
+  }
+
+  // 知识资产（报价模板、CE 话术这类）也一并推荐，排在训练条目后面
+  for (const asset of assetHays) {
+    if (matches.length >= limit) break;
+    const matched = [...models, ...words].filter((token) => asset.hay.includes(token));
+    if (!matched.length) continue;
+    matches.push({
+      title: asset.title,
+      snippet: asset.body.replace(/\s+/g, " ").slice(0, 300),
+      score: matched.reduce((sum, token) => sum + (models.includes(token) ? 12 : 3), 0),
+      kind: "asset",
+      kbName: "知识资产",
+      matched
+    });
+  }
+
+  const signals = [...models, ...words];
+  const covered: string[] = [];
+  const missing: string[] = [];
+  for (const signal of signals) {
+    const inFacts = facts.some((fact) => `${fact.q} ${fact.a} ${fact.tags}`.toLowerCase().includes(signal));
+    const inAssets = assetHays.some((asset) => asset.hay.includes(signal));
+    if (inFacts || inAssets) covered.push(signal);
+    else missing.push(signal);
+  }
+
+  const unmatchedModels = models.filter((model) => !facts.some((fact) => `${fact.q} ${fact.a} ${fact.tags}`.toLowerCase().includes(model)));
+  const level: KbCoverage["level"] = !matches.length ? "none" : missing.length ? "thin" : "good";
+  const missingText = missing.slice(0, 4).join("、");
+  const note = unmatchedModels.length
+    ? `客户点名的 ${unmatchedModels.join("、")} 库里没有 —— 下面这些是同品类资料，只能参考，参数不许套用`
+    : level === "good"
+      ? `命中 ${matches.length} 条，客户问到的点库里都有出处`
+      : level === "thin"
+        ? `命中 ${matches.length} 条，但「${missingText}」在库里找不到 —— 回复时不许编，让客户等一下或转人工`
+        : facts.length
+          ? `库里 ${facts.length} 条事实，没有一条对得上「${missingText || "这句话"}」 —— 建议按这条缺口补训练`
+          : "当前账号启用的知识库是空的，Bot 只能反问，建议先训练产品资料";
+
+  return { matches, coverage: { level, signals, covered, missing, unmatchedModels, note }, librarySize: facts.length };
+}
+
+export interface KbGapItem {
+  signal: string;
+  kind: "model" | "topic";
+  count: number;
+  customerName: string;
+  sample: string;
+}
+
+export interface KbGapReport {
+  items: KbGapItem[];
+  scanned: number;
+  windowDays: number;
+  librarySize: number;
+  note: string;
+}
+
+const KB_GAP_CACHE = new Map<string, { at: number; report: KbGapReport }>();
+const KB_GAP_TTL = 5 * 60_000;
+
+/**
+ * 知识缺口榜：最近 30 天客户问到、但库里没有的型号/话题，按出现次数排。
+ *
+ * 这是「该补什么」的唯一依据 —— 不靠猜哪个型号缺，只看客户实际问过什么而库里答不上来。
+ */
+export async function knowledgeGapReport(user: SessionUser, limit = 8): Promise<KbGapReport> {
+  const cached = KB_GAP_CACHE.get(user.id);
+  if (cached && Date.now() - cached.at < KB_GAP_TTL) return cached.report;
+
+  const facts = await trainedFacts(user);
+  const store = getStore();
+  const clock = messageClock(store.whatsappMessages);
+  const windowDays = 30;
+  const cutoff = clock.nowMs - windowDays * 24 * 3600 * 1000;
+  const customerName = new Map(store.customers.map((c) => [c.id, c.company || c.contact || c.whatsapp || c.id]));
+
+  const tally = new Map<string, KbGapItem>();
+  const factHays = facts.map((fact) => `${fact.q} ${fact.a} ${fact.tags}`.toLowerCase());
+  const covered = (signal: string) => factHays.some((hay) => hay.includes(signal));
+
+  // 按「客户」聚合，不是按「单条消息」：一个型号可能出现在他第三句话里，
+  // 逐条扫会把「Flakes」「ok」这种碎片也算成缺口，看着像噪音。
+  const byCustomer = new Map<string, WhatsAppMessage[]>();
+  for (const message of store.whatsappMessages) {
+    if (message.direction !== "inbound") continue;
+    if (Date.parse(message.createdAt || "") < cutoff) continue;
+    const body = String(message.contentTranslated || message.content || "").trim();
+    if (!body) continue;
+    if (looksLikeSpam(body)) continue;
+    const list = byCustomer.get(message.customerId) || [];
+    list.push(message);
+    byCustomer.set(message.customerId, list);
+  }
+
+  let scanned = 0;
+  for (const [customerId, list] of byCustomer) {
+    const msgs = list.sort((a, b) => Date.parse(a.createdAt || "") - Date.parse(b.createdAt || ""));
+    const context = inboundContext(msgs, 3);
+    if (!context) continue;
+    scanned += 1;
+    const { models, words } = extractSignals(context);
+    const bump = (signal: string, kind: KbGapItem["kind"]) => {
+      if (covered(signal)) return;
+      const prev = tally.get(signal);
+      if (prev) prev.count += 1;
+      else tally.set(signal, { signal, kind, count: 1, customerName: customerName.get(customerId) || "", sample: context.slice(0, 120) });
+    };
+    for (const model of models) bump(model, "model");
+    // 话题只看长词，否则 kind / size / belt 这类会排在型号前面，看着像噪音
+    for (const word of words.filter((w) => w.length >= 6).slice(0, 4)) bump(word, "topic");
+  }
+
+  const items = [...tally.values()]
+    // 只被一个客户提过一次的话题，多半是口音/拼写造成的碎片，不上榜；型号不受这个限制
+    .filter((item) => item.kind === "model" || item.count >= 2)
+    // 型号缺口比话题缺口的优先级高：型号决定「能不能接这一单」
+    .sort((a, b) => (b.kind === "model" ? 1 : 0) - (a.kind === "model" ? 1 : 0) || b.count - a.count)
+    .slice(0, limit);
+  const report: KbGapReport = {
+    items,
+    scanned,
+    windowDays,
+    librarySize: facts.length,
+    note: items.length
+      ? `最近 ${windowDays} 天 ${scanned} 个客户的对话里，有 ${items.length} 个点库里答不上来`
+      : `最近 ${windowDays} 天 ${scanned} 个客户的对话里没有发现知识缺口`
+  };
+  KB_GAP_CACHE.set(user.id, { at: Date.now(), report });
+  return report;
+}
+
+/** 给「一条具体的客户消息」出推荐：接口与界面都用它，保证两边看到的是同一份东西。 */
+export async function knowledgeRecommendationForCustomer(
+  user: SessionUser,
+  customerId: string,
+  limit = 6
+): Promise<KbRecommendationResult | null> {
+  const store = getStore();
+  const customer = store.customers.find((c) => c.id === customerId);
+  if (!customer || !canAccessCustomer(user, customer)) return null;
+  const msgs = store.whatsappMessages
+    .filter((m) => m.customerId === customer.id && String(m.content || "").trim())
+    .sort((a, b) => Date.parse(a.createdAt || "") - Date.parse(b.createdAt || ""));
+  const last = [...msgs].reverse().find((m) => m.direction === "inbound");
+  if (!last) return null;
+  const inboundText = String(last.contentTranslated || last.content || "").trim();
+  // 检索用最近几条客户消息：客户把一句话拆成好几条发是常态
+  const context = inboundContext(msgs) || inboundText;
+  const result = await recommendKnowledge(user, context, limit);
+  return {
+    customerId: customer.id,
+    customerName: customer.company || customer.contact || customer.whatsapp || customer.id,
+    inboundText: inboundText.slice(0, 300),
+    ...result
+  };
 }
 
 /* ------------------------------------------------------------------ 判定 */
@@ -414,33 +846,40 @@ interface DraftResponse {
   reasonForHuman: string;
 }
 
-function buildPrompt(input: { customer: Customer; settings: AutoReplySettings; history: WhatsAppMessage[]; kb: KbHit[] }): string {
-  const { customer, settings, history, kb } = input;
-  const conv = history
-    .slice(-6)
-    .map((m) => `${m.direction === "outbound" ? "我方" : "客户"}: ${(m.contentTranslated || m.content || "").replace(/\s+/g, " ").slice(0, 220)}`)
-    .join("\n");
-  const kbLines = kb.map((k) => `- ${k.title}: ${k.snippet}`).join("\n") || "（无命中，只能基于已有对话回答）";
-  return [
-    "你是外贸公司的 WhatsApp 销售助理，替业务员先回客户一条消息。",
-    `客户：${customer.company || "未知公司"}（${customer.country || "未知国家"}）`,
-    "",
-    "最近对话（旧→新）：",
-    conv || "（无历史）",
-    "",
-    "知识库可引用的事实：",
-    kbLines,
-    "",
-    "硬性规则：",
-    "1. 用客户上一条消息的语言回复（英语/西语/俄语…原样跟随），不要中英混排；",
-    `2. 不超过 ${settings.maxChars} 个字符，口语、可直接发送，不要标题、不要 Markdown、不要堆 emoji；`,
-    "3. 知识库里命中的量程、精度、响应时间、认证、质保，直接给出具体数值，不要回「我没有确认的规格」；",
-    "4. 知识库确实没覆盖的部分不许编数字或承诺；先问一个最关键的问题（物料/量程/安装位置），并说明可发对应型号规格书；",
-    "5. 只要涉及价格/折扣/合同/投诉/索赔/退款，必须把 needsHuman 设为 true；",
-    settings.signature ? `6. 结尾单独一行落款：${settings.signature}` : "6. 不要写额外落款。",
-    "",
-    '只输出 JSON，不要解释：{"reply":"客户语言正文","language":"en","confidence":0.85,"needsHuman":false,"reasonForHuman":""}'
-  ].join("\n");
+/** 客户这条消息大概是什么语言：决定该用什么语言回，以及要不要提醒模型别写长句。 */
+function guessLanguage(text: string): string {
+  if (/[\u4e00-\u9fa5]/.test(text)) return "中文";
+  if (/[\u0400-\u04ff]/.test(text)) return "俄语";
+  if (/[ãõç]|ção|não|você/i.test(text)) return "葡萄牙语";
+  if (/[ñ¿¡]|gracias|precio/i.test(text)) return "西班牙语";
+  return "英语（或客户上一句用的语言）";
+}
+
+/**
+ * 出稿提示词：整个交给 kevinsale —— 风格卡 + 本轮技巧 + 他真发过的句子 + 事实边界。
+ * 这里不再自己编一套「AI 销售助理」的口吻，那种口吻正好是他说过「不像我」的东西。
+ */
+function buildPrompt(input: {
+  customer: Customer;
+  settings: AutoReplySettings;
+  history: WhatsAppMessage[];
+  kb: KbHit[];
+  inboundText: string;
+}): { prompt: string; intents: string[] } {
+  const { customer, history, kb, inboundText } = input;
+  return buildKevinsalePrompt({
+    customerName: customer.company || customer.contact || customer.whatsapp || "客户",
+    country: customer.country || "未知国家",
+    language: guessLanguage(inboundText),
+    history: history.map((m) => ({
+      direction: m.direction,
+      text: String(m.contentTranslated || m.content || "")
+    })),
+    kb: kb.map((k) => ({ title: k.title, snippet: k.snippet })),
+    inboundText,
+    maxChars: input.settings.maxChars,
+    signature: input.settings.signature
+  });
 }
 
 export class AutoReplyUnavailableError extends Error {
@@ -453,36 +892,65 @@ export class AutoReplyUnavailableError extends Error {
   }
 }
 
+interface ComposeResult {
+  draft: DraftResponse;
+  model: string;
+  verdict: StyleVerdict | null;
+  intents: string[];
+  /** 第二版仍然不合格时，这里记着第一版的分数，便于对比 */
+  firstScore?: number;
+}
+
+/**
+ * 出稿 + 自检 + 打回重写一次。
+ *
+ * 风格不合格的处理顺序：
+ *   1. 有 error 级问题（模板腔 / 企业签名 / 分段长信）→ 把问题原样丢回模型重写一次；
+ *   2. 重写后仍 error 级 → 交回调用方，由它记 stopped（不发）；
+ *   3. 只是分数低（< minStyleScore）→ 交回调用方，落草稿等人工。
+ * 永不返回「模板兜底文本」。
+ */
 async function composeReply(
   userId: string,
   settings: AutoReplySettings,
-  input: { customer: Customer; history: WhatsAppMessage[]; kb: KbHit[] }
-): Promise<{ draft: DraftResponse; model: string }> {
+  input: { customer: Customer; history: WhatsAppMessage[]; kb: KbHit[]; inboundText: string }
+): Promise<ComposeResult> {
   const candidates = modelCandidates(userId, settings.model);
   if (!candidates.length) {
     throw new AutoReplyUnavailableError("没有可用的 AI 模型，未发送任何回复", "到「AI 模型配置」启用一个带 apiKey 的模型");
   }
-  const prompt = buildPrompt({ ...input, settings });
+  const built = buildPrompt({ ...input, settings });
   const failures: string[] = [];
   let lastRaw = "";
+  let firstScore: number | undefined;
+
   for (const config of candidates) {
+    let repair = "";
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       try {
-        const answer = await callAiModelResilient(config, prompt, 8_000, 90_000, 700);
+        const answer = await callAiModelResilient(config, built.prompt + repair, 8_000, 90_000, 700);
         lastRaw = answer.content;
         const raw = extractJsonObject(answer.content) as Record<string, unknown>;
         const reply = String(raw?.reply || "").trim();
         if (!reply) throw new Error("模型没写出正文");
-        return {
-          draft: {
-            reply,
-            language: String(raw?.language || "auto").slice(0, 16),
-            confidence: Number(raw?.confidence ?? 0.7),
-            needsHuman: Boolean(raw?.needsHuman),
-            reasonForHuman: String(raw?.reasonForHuman || "").slice(0, 200)
-          },
-          model: answer.model || config.model
+        const draft: DraftResponse = {
+          reply,
+          language: String(raw?.language || "auto").slice(0, 16),
+          confidence: Number(raw?.confidence ?? 0.7),
+          needsHuman: Boolean(raw?.needsHuman),
+          reasonForHuman: String(raw?.reasonForHuman || "").slice(0, 200)
         };
+        if (!settings.styleGuard) {
+          return { draft, model: answer.model || config.model, verdict: null, intents: built.intents };
+        }
+        const verdict = lintKevinsaleReply(reply);
+        const tooLow = verdict.score < settings.minStyleScore;
+        if ((verdict.hardFail || tooLow) && attempt === 1) {
+          firstScore = verdict.score;
+          repair = "\n\n" + styleRepairNote(verdict);
+          continue;
+        }
+        return { draft, model: answer.model || config.model, verdict, intents: built.intents, firstScore };
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         failures.push(`${config.name || config.model}${attempt === 2 ? "（重试后仍失败）" : ""}：${msg}`);
@@ -506,28 +974,45 @@ async function sendReply(user: SessionUser, customer: Customer, text: string): P
   if (!target) return { ok: false, waMessageId: "", detail: "该客户没有 WhatsApp 号码" };
   try {
     whatsappWebManager.touchActivity(binding.clientId);
-    const sent = await whatsappWebManager.sendMessage(binding.clientId, target, text);
-    if (!sent.ok) return { ok: false, waMessageId: "", detail: "WhatsApp 发送失败" };
+    // 他是一条一句发出去的，不是一整段。这里按换行拆成多条气泡，中间留 0.7–1.6 秒，
+    // 免得四条消息在同一毫秒落地、一眼就是机器发的。
+    const bubbles = splitBubbles(text);
+    if (!bubbles.length) return { ok: false, waMessageId: "", detail: "回复正文为空" };
     const store = getStore();
-    const now = new Date().toISOString();
-    store.whatsappMessages.push({
-      id: `wam_${Date.now()}_${randomBytes(3).toString("hex")}`,
-      customerId: customer.id,
-      direction: "outbound",
-      content: text,
-      contentTranslated: "",
-      mediaUrl: "",
-      status: "sent",
-      waMessageId: sent.waMessageId || "",
-      createdAt: now
-    });
+    const sentIds: string[] = [];
+    for (const [index, bubble] of bubbles.entries()) {
+      const sent = await whatsappWebManager.sendMessage(binding.clientId, target, bubble);
+      if (!sent.ok) {
+        return {
+          ok: false,
+          waMessageId: sentIds.join(","),
+          detail: bubbles.length > 1 ? `第 ${index + 1}/${bubbles.length} 条发送失败` : "WhatsApp 发送失败"
+        };
+      }
+      sentIds.push(sent.waMessageId || "");
+      const now = new Date().toISOString();
+      store.whatsappMessages.push({
+        id: `wam_${Date.now()}_${randomBytes(3).toString("hex")}`,
+        customerId: customer.id,
+        direction: "outbound",
+        content: bubble,
+        contentTranslated: "",
+        mediaUrl: "",
+        status: "sent",
+        waMessageId: sent.waMessageId || "",
+        createdAt: now
+      });
+      if (index < bubbles.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 700 + Math.floor(Math.random() * 900)));
+      }
+    }
     const bindingRow = store.whatsappBindings.find((b) => b.customerId === customer.id);
     if (bindingRow) {
       bindingRow.unreadCount = 0;
-      bindingRow.lastMessageAt = now;
+      bindingRow.lastMessageAt = new Date().toISOString();
     }
     await store.persist();
-    return { ok: true, waMessageId: sent.waMessageId || "", detail: "已发送" };
+    return { ok: true, waMessageId: sentIds.join(","), detail: bubbles.length > 1 ? `已发送 ${bubbles.length} 条` : "已发送" };
   } catch (error) {
     return { ok: false, waMessageId: "", detail: error instanceof Error ? error.message : String(error) };
   }
@@ -604,6 +1089,8 @@ export async function evaluateCustomer(user: SessionUser, customerId: string, op
   }
 
   const kb = await matchKnowledgeFor(user, inboundText, 5);
+  // 记录引用来源：「它凭什么这么回」要能查到具体条目，不能只写一句「用了知识库」
+  base.kbUsed = kb.map((hit) => ({ title: hit.title.slice(0, 80), kbName: hit.kbName || "", score: hit.score }));
   if (kb.length) {
     console.log(`[auto-reply] 知识库命中 ${kb.length} 条：${kb.map((k) => k.title.slice(0, 40)).join(" / ")}`);
   } else {
@@ -612,11 +1099,18 @@ export async function evaluateCustomer(user: SessionUser, customerId: string, op
   const startedAt = Date.now();
   let draft: DraftResponse | null = null;
   let model = "";
+  let verdict: StyleVerdict | null = null;
+  let intents: string[] = [];
   if (!escalation) {
     try {
-      const composed = await composeReply(user.id, settings, { customer, history: msgs.slice(-6), kb });
+      const composed = await composeReply(user.id, settings, { customer, history: msgs.slice(-6), kb, inboundText });
       draft = composed.draft;
       model = composed.model;
+      verdict = composed.verdict;
+      intents = composed.intents;
+      if (verdict) {
+        console.log(`[auto-reply] 风格自检 ${verdict.score} 分${composed.firstScore !== undefined ? `（首版 ${composed.firstScore}，已重写一次）` : ""} ${verdict.issues.map((i) => i.rule).join(",")}`);
+      }
       cooldownUntil.delete(user.id);
     } catch (error) {
       if (error instanceof AutoReplyUnavailableError) {
@@ -641,15 +1135,42 @@ export async function evaluateCustomer(user: SessionUser, customerId: string, op
     return null;
   }
 
-  if (needsHuman || settings.mode === "draft" || options.draftOnly) {
+  const styleScore = verdict?.score;
+  const styleIssues = verdict ? verdict.issues.slice(0, 6).map((i) => `${i.rule}：${i.message}`) : undefined;
+  const styleLow = Boolean(settings.styleGuard && verdict && verdict.score < settings.minStyleScore);
+  const styleBroken = Boolean(settings.styleGuard && verdict && verdict.hardFail);
+
+  // 硬性不像（模板腔 / 企业签名 / 分段长信）：不发也不冒充，整条记 stopped，让人看见
+  if (styleBroken) {
+    await appendEntry(user.id, {
+      ...base,
+      replyText: draft.reply,
+      status: "stopped",
+      reason: `风格自检不通过（${styleScore} 分）：${(styleIssues || []).slice(0, 3).join("；")}`,
+      model,
+      confidence: draft.confidence,
+      latencyMs,
+      styleScore,
+      styleIssues,
+      styleIntents: intents
+    });
+    return null;
+  }
+
+  if (needsHuman || styleLow || settings.mode === "draft" || options.draftOnly) {
     return appendEntry(user.id, {
       ...base,
       replyText: draft.reply,
       status: "draft",
-      reason: needsHuman ? reason : "模式为「先出草稿待批」",
+      reason: styleLow
+        ? `风格分 ${styleScore} 低于下限 ${settings.minStyleScore}，不直接发，留人工`
+        : needsHuman ? reason : "模式为「先出草稿待批」",
       model,
       confidence: draft.confidence,
-      latencyMs
+      latencyMs,
+      styleScore,
+      styleIssues,
+      styleIntents: intents
     });
   }
 
@@ -662,6 +1183,9 @@ export async function evaluateCustomer(user: SessionUser, customerId: string, op
     model,
     confidence: draft.confidence,
     latencyMs,
+    styleScore,
+    styleIssues,
+    styleIntents: intents,
     waMessageId: sent.waMessageId
   });
 }

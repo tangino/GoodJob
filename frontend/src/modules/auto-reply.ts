@@ -21,6 +21,8 @@ interface Settings {
   maxChars: number;
   signature: string;
   model: string;
+  styleGuard: boolean;
+  minStyleScore: number;
 }
 
 interface Entry {
@@ -34,6 +36,11 @@ interface Entry {
   model: string;
   confidence: number;
   latencyMs: number;
+  styleScore?: number;
+  styleIssues?: string[];
+  styleIntents?: string[];
+  /** 这次引用的库内资料（标题 + 来源库） */
+  kbUsed?: Array<{ title: string; kbName: string; score: number }>;
   at: string;
 }
 
@@ -47,6 +54,50 @@ interface Pending {
   ageSeconds?: number;
 }
 
+interface KbMatch {
+  title: string;
+  snippet: string;
+  score: number;
+  kind: string;
+  kbName: string;
+  matched: string[];
+}
+
+interface KbCoverage {
+  level: "good" | "thin" | "none";
+  signals: string[];
+  covered: string[];
+  missing: string[];
+  unmatchedModels?: string[];
+  note: string;
+}
+
+interface KbResult {
+  customerId: string;
+  customerName: string;
+  inboundText: string;
+  matches: KbMatch[];
+  coverage: KbCoverage | null;
+  librarySize: number;
+  message?: string;
+}
+
+interface GapItem {
+  signal: string;
+  kind: "model" | "topic";
+  count: number;
+  customerName: string;
+  sample: string;
+}
+
+interface GapReport {
+  items: GapItem[];
+  scanned: number;
+  windowDays: number;
+  librarySize: number;
+  note: string;
+}
+
 interface State {
   settings: Settings;
   intelligence: { ready: boolean; detail: string; coolingDownMs: number };
@@ -54,11 +105,28 @@ interface State {
   stats: { todaySent: number; todayDraft: number; todaySkipped: number; todayStopped: number; pendingCustomers: number };
   entries: Entry[];
   pending: Pending[];
+  style?: { version: string; techniques: number; outbound: number; handwritten: number; medianChars: number };
 }
 
 let state: State | null = null;
 let busy = false;
 let inited = false;
+/** 知识库推荐当前看的是哪个客户（刷新后保持选择，不跳回去） */
+let kbCustomerId = "";
+let kbResult: KbResult | null = null;
+
+const KIND_TEXT: Record<string, string> = {
+  qa: "问答",
+  snippet: "原文片段",
+  policy: "商务口径",
+  asset: "知识资产"
+};
+
+const COVERAGE_CLASS: Record<KbCoverage["level"], string> = {
+  good: "is-good",
+  thin: "is-thin",
+  none: "is-none"
+};
 
 const STATUS_TEXT: Record<Entry["status"], string> = {
   sent: "已自动发出",
@@ -125,6 +193,12 @@ function renderChips(data: State) {
     const span = channel.querySelector("span");
     if (span) span.textContent = `通道：${data.channel.detail}`;
   }
+  const style = qs<HTMLElement>("#arChipStyle");
+  if (style && data.style) {
+    style.className = "ar-chip is-ok";
+    const span = style.querySelector("span");
+    if (span) span.textContent = `风格：kevinsale v${data.style.version} · ${data.style.techniques} 条技巧 · ${data.style.outbound} 条语料`;
+  }
   const stats = qs<HTMLElement>("#arChipStats");
   if (stats) {
     const s = data.stats;
@@ -143,6 +217,7 @@ function renderSettings(settings: Settings) {
   set("#arInterval", String(settings.minIntervalMinutes));
   set("#arLimit", String(settings.dailyLimit));
   set("#arMaxChars", String(settings.maxChars));
+  set("#arStyleMin", String(settings.minStyleScore));
   set("#arSignature", settings.signature);
   set("#arKeywords", settings.escalateKeywords.join(", "));
   set("#arModel", settings.model);
@@ -169,6 +244,7 @@ function renderPending(pending: Pending[]) {
         <p class="ar-quote">${escapeHtml(wait)}</p>
         <div class="ar-item-actions">
           <button type="button" class="ar-ghost" data-ar-try="${escapeHtml(item.customerId)}">试生成一条（不发送）</button>
+          <button type="button" class="ar-ghost" data-ar-kb="${escapeHtml(item.customerId)}">看推荐资料</button>
         </div>
       </li>`;
     })
@@ -188,6 +264,10 @@ function renderEntries(entries: Entry[]) {
       const reason = entry.reason
         ? `<p class="ar-note${bad ? " is-bad" : ""}">${escapeHtml(entry.reason)}</p>`
         : "";
+      const styleTag = typeof entry.styleScore === "number"
+        ? `<span class="ar-tag ${entry.styleScore >= 75 ? "" : "is-warn"}" title="${escapeHtml((entry.styleIssues || []).join("；"))}">风格 ${entry.styleScore}</span>`
+        : "";
+      const bubbles = entry.replyText ? entry.replyText.split(/\n+/).filter(Boolean) : [];
       const actions =
         entry.status === "draft"
           ? `<div class="ar-item-actions">
@@ -200,15 +280,127 @@ function renderEntries(entries: Entry[]) {
           <b>${escapeHtml(entry.customerName)}</b>
           <span class="ar-tag ${entry.status}">${STATUS_TEXT[entry.status]}</span>
           ${entry.model ? `<span class="ar-tag">${escapeHtml(entry.model)}</span>` : ""}
+          ${styleTag}
+          ${entry.kbUsed?.length ? `<span class="ar-tag" title="${escapeHtml(entry.kbUsed.map((k) => `${k.title}${k.kbName ? ` · ${k.kbName}` : ""}`).join("；"))}">引用 ${entry.kbUsed.length} 条</span>` : ""}
           <time>${escapeHtml(clock(entry.at))}</time>
         </div>
         <p class="ar-quote"><b>客户：</b>${escapeHtml(entry.inboundText || "（附件）")}</p>
-        ${entry.replyText ? `<p class="ar-reply">${escapeHtml(entry.replyText)}</p>` : ""}
+        ${bubbles.length > 1
+          ? `<div class="ar-bubbles">${bubbles.map((b) => `<p class="ar-reply">${escapeHtml(b)}</p>`).join("")}</div>`
+          : entry.replyText ? `<p class="ar-reply">${escapeHtml(entry.replyText)}</p>` : ""}
         ${reason}
         ${actions}
       </li>`;
     })
     .join("");
+}
+
+/** 知识库推荐列：一条资料一张卡，写清「命中什么」「来自哪个库」。 */
+function renderKnowledge(result: KbResult | null) {
+  kbResult = result;
+  const list = qs<HTMLElement>("#arKbList");
+  const count = qs<HTMLElement>("#arKbCount");
+  const inbound = qs<HTMLElement>("#arKbInbound");
+  const coverage = qs<HTMLElement>("#arKbCoverage");
+  if (!list) return;
+
+  if (!result || !result.customerId) {
+    if (count) count.textContent = "0";
+    if (inbound) inbound.textContent = result?.message || "现在没有等回复的客户。";
+    if (coverage) {
+      coverage.className = "ar-cover";
+      coverage.textContent = "";
+    }
+    list.innerHTML = '<li class="ar-empty">有客户来信后，这里会列出该引用的库内资料。</li>';
+    return;
+  }
+
+  if (count) count.textContent = String(result.matches.length);
+  if (inbound) inbound.textContent = `${result.customerName}：${result.inboundText || "（附件）"}`;
+  if (coverage) {
+    coverage.className = `ar-cover ${result.coverage ? COVERAGE_CLASS[result.coverage.level] : ""}`;
+    coverage.textContent = result.coverage ? result.coverage.note : "";
+  }
+  if (!result.matches.length) {
+    list.innerHTML = `<li class="ar-empty">库里 ${result.librarySize} 条事实，没有一条对得上这句。可以按下面的「缺什么」补训练。</li>`;
+    return;
+  }
+  list.innerHTML = result.matches
+    .map((match, index) => `<li class="ar-item">
+        <div class="ar-item-head">
+          <b>${escapeHtml(match.title.slice(0, 60))}</b>
+          <span class="ar-tag">${escapeHtml(KIND_TEXT[match.kind] || match.kind)}</span>
+          <span class="ar-tag">${escapeHtml(match.kbName || "未命名库")}</span>
+        </div>
+        ${match.matched.length ? `<div class="ar-match">${match.matched.map((m) => `<span class="ar-chip-sm">${escapeHtml(m)}</span>`).join("")}</div>` : ""}
+        <p class="ar-snippet" data-ar-snippet="${index}">${escapeHtml(match.snippet)}</p>
+      </li>`)
+    .join("");
+}
+
+/** 缺口榜：客户真问过、库里没有的型号/话题。这是「该补什么」的依据，不是猜的。 */
+function renderGaps(report: GapReport | null) {
+  const list = qs<HTMLElement>("#arGapList");
+  const count = qs<HTMLElement>("#arGapCount");
+  const note = qs<HTMLElement>("#arGapNote");
+  if (!list) return;
+  if (!report) {
+    list.innerHTML = '<li class="ar-empty">正在统计…</li>';
+    return;
+  }
+  if (count) count.textContent = String(report.items.length);
+  if (note) note.textContent = report.note;
+  if (!report.items.length) {
+    list.innerHTML = '<li class="ar-empty">最近没有发现缺口。</li>';
+    return;
+  }
+  list.innerHTML = report.items
+    .map((item) => `<li class="ar-gap">
+        <b>${escapeHtml(item.signal)}</b>
+        <span>${escapeHtml(item.kind === "model" ? "型号" : "话题")} · ${escapeHtml(item.customerName || "")}</span>
+        <em>${item.count} 个客户</em>
+      </li>`)
+    .join("");
+}
+
+function fillKbWho(pending: Pending[]) {
+  const select = qs<HTMLSelectElement>("#arKbWho");
+  if (!select) return;
+  if (!pending.length) {
+    select.innerHTML = '<option value="">（没有等回复的客户）</option>';
+    select.value = "";
+    kbCustomerId = "";
+    return;
+  }
+  const keep = pending.some((item) => item.customerId === kbCustomerId) ? kbCustomerId : pending[0].customerId;
+  kbCustomerId = keep;
+  select.innerHTML = pending
+    .map((item) => `<option value="${escapeHtml(item.customerId)}">${escapeHtml(item.customerName)}</option>`)
+    .join("");
+  select.value = keep;
+}
+
+async function refreshKnowledge() {
+  if (!kbCustomerId) {
+    renderKnowledge(null);
+    return;
+  }
+  try {
+    const result = await api<KbResult & { ok: boolean }>(`/api/auto-reply/knowledge?customerId=${encodeURIComponent(kbCustomerId)}`);
+    renderKnowledge(result);
+  } catch (error) {
+    renderKnowledge(null);
+    toast(error instanceof Error ? error.message : "知识库推荐加载失败", "error");
+  }
+}
+
+async function refreshGaps() {
+  try {
+    const report = await api<GapReport & { ok: boolean }>("/api/auto-reply/knowledge/gaps");
+    renderGaps(report);
+  } catch {
+    renderGaps(null);
+  }
 }
 
 function render() {
@@ -217,6 +409,7 @@ function render() {
   renderChips(state);
   renderSettings(state.settings);
   renderPending(state.pending);
+  fillKbWho(state.pending);
   renderEntries(state.entries);
 }
 
@@ -224,6 +417,8 @@ async function load(showToast = false) {
   const data = await api<State & { ok: boolean }>("/api/auto-reply/state");
   state = data;
   render();
+  void refreshKnowledge();
+  void refreshGaps();
   if (showToast) toast("已刷新", "success");
 }
 
@@ -257,6 +452,7 @@ async function saveSettings() {
     minIntervalMinutes: Number(qs<HTMLInputElement>("#arInterval")?.value || 30),
     dailyLimit: Number(qs<HTMLInputElement>("#arLimit")?.value || 40),
     maxChars: Number(qs<HTMLInputElement>("#arMaxChars")?.value || 480),
+    minStyleScore: Number(qs<HTMLInputElement>("#arStyleMin")?.value || 75),
     activeHoursStart: Number(qs<HTMLSelectElement>("#arStart")?.value || 8),
     activeHoursEnd: Number(qs<HTMLSelectElement>("#arEnd")?.value || 22),
     signature: qs<HTMLInputElement>("#arSignature")?.value.trim() || "",
@@ -323,6 +519,14 @@ export function initAutoReply() {
 
   // 事件委托：列表是动态渲染的，逐个绑会漏掉后刷出来的行
   qs<HTMLElement>("#arPendingList")?.addEventListener("click", (event) => {
+    const kbBtn = (event.target as HTMLElement).closest<HTMLElement>("[data-ar-kb]");
+    if (kbBtn) {
+      kbCustomerId = kbBtn.dataset.arKb || "";
+      const select = qs<HTMLSelectElement>("#arKbWho");
+      if (select) select.value = kbCustomerId;
+      void refreshKnowledge();
+      return;
+    }
     const btn = (event.target as HTMLElement).closest<HTMLElement>("[data-ar-try]");
     if (!btn) return;
     const customerId = btn.dataset.arTry || "";
@@ -335,6 +539,25 @@ export function initAutoReply() {
       if (!result.entry) toast(result.message || "这次没有生成草稿（原因见记录）", "info");
       else toast("已生成草稿，往下看「回复记录」", "success");
     }, "生成中…");
+  });
+
+  qs<HTMLSelectElement>("#arKbWho")?.addEventListener("change", (event) => {
+    kbCustomerId = (event.currentTarget as HTMLSelectElement).value;
+    void refreshKnowledge();
+  });
+
+  // 摘要点开看全文：推荐的第一屏只放三行，别让人以为资料就这么多
+  qs<HTMLElement>("#arKbList")?.addEventListener("click", (event) => {
+    const snippet = (event.target as HTMLElement).closest<HTMLElement>("[data-ar-snippet]");
+    if (!snippet) return;
+    snippet.classList.toggle("is-open");
+  });
+
+  qs<HTMLButtonElement>("#arGapBtn")?.addEventListener("click", () => {
+    void withBusy(async () => {
+      await refreshGaps();
+      toast("缺口已重算", "success");
+    }, "统计中…");
   });
 
   qs<HTMLElement>("#arLogList")?.addEventListener("click", (event) => {
