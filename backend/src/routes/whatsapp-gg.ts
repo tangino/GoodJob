@@ -16,6 +16,7 @@ import { z } from "zod";
 import { callAiModel, extractJsonObject } from "../ai-model-runtime.js";
 import { canSeeOwner, publicUser, requireAuth } from "../auth.js";
 import { readJsonSetting, writeJsonSetting } from "../json-settings.js";
+import { scheduleAutoReply } from "../auto-reply-service.js";
 import { captureWhatsappInboundReply } from "../lead-reply.js";
 import { asyncRoute, createLeadFromSource, currentMinuteText, getAiConfig, ownedCustomersFor } from "../server-core.js";
 import { getStore } from "../store.js";
@@ -693,6 +694,8 @@ export function registerGoldenGainWhatsAppRoutes(app: Express) {
           teamId: user.teamId,
           counterpartName: ev.senderName
         }).catch(() => undefined);
+        // 客户回话已入库：交给自动回复 Bot 排期（等 delaySeconds 后判断要不要替业务员先回）
+        scheduleAutoReply(user, customer!.id);
         if (rawBody && !isMostlyChinese(rawBody)) {
           void (async () => {
             try {

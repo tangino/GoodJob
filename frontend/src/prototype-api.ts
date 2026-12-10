@@ -4567,6 +4567,9 @@ export function activateNavView(view: string, after?: () => void) {
   if (view === "bot-workforce") {
     void import("./modules/bots.js").then((m) => m.initBotWorkforce()).catch(() => {});
   }
+  if (view === "auto-reply") {
+    void import("./modules/auto-reply.js").then((m) => m.initAutoReply()).catch(() => {});
+  }
   if (view === "customers") {
     renderCustomers(state.customers);
   }

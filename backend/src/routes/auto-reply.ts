@@ -1,0 +1,156 @@
+/**
+ * 自动回复 Bot 的接口。
+ *
+ * 一条铁律：这里**没有**「用模板兜底生成一条」的接口。
+ * 模型不通就返回 stopped 的原因，界面上如实显示「智能不可用，已停止」，
+ * 不让老板以为客户已经被回复过。
+ */
+import type { Express } from "express";
+import { z } from "zod";
+import { requireAuth } from "../auth.js";
+import { asyncRoute } from "../server-core.js";
+import { getStore } from "../store.js";
+import {
+  AUTO_REPLY_DEFAULTS,
+  autoReplyChannel,
+  canAccessCustomer,
+  autoReplyIntelligence,
+  dismissAutoReplyDraft,
+  evaluateCustomer,
+  listAutoReplyEntries,
+  loadAutoReplySettings,
+  saveAutoReplySettings,
+  scheduleAutoReply,
+  sendAutoReplyDraft
+} from "../auto-reply-service.js";
+
+const settingsSchema = z.object({
+  enabled: z.boolean().optional(),
+  mode: z.enum(["draft", "auto"]).optional(),
+  delaySeconds: z.coerce.number().int().min(0).max(3600).optional(),
+  activeHoursStart: z.coerce.number().int().min(0).max(23).optional(),
+  activeHoursEnd: z.coerce.number().int().min(0).max(23).optional(),
+  timezone: z.string().trim().max(64).optional(),
+  dailyLimit: z.coerce.number().int().min(1).max(500).optional(),
+  minIntervalMinutes: z.coerce.number().int().min(0).max(1440).optional(),
+  escalateKeywords: z.array(z.string().trim().max(40)).max(40).optional(),
+  escalatePrice: z.boolean().optional(),
+  maxChars: z.coerce.number().int().min(80).max(2000).optional(),
+  signature: z.string().max(120).optional(),
+  model: z.string().trim().max(120).optional()
+});
+
+export function registerAutoReplyRoutes(app: Express) {
+  app.get("/api/auto-reply/state", requireAuth, asyncRoute(async (req, res) => {
+    const user = req.user!;
+    const settings = await loadAutoReplySettings(user.id);
+    const entries = await listAutoReplyEntries(user.id);
+    const intelligence = autoReplyIntelligence(user.id);
+    const channel = await autoReplyChannel(user.id);
+    const store = getStore();
+    const today = new Date().toISOString().slice(0, 10);
+
+    // 等回复的会话：客户最后一条是入站、我方之后没发过、且不是刚刚（还没到延迟窗口也算，标出剩余秒数）
+    const pending: Array<{
+      customerId: string;
+      customerName: string;
+      country: string;
+      inboundText: string;
+      inboundAt: string;
+      waitSeconds: number;
+    }> = [];
+    for (const customer of store.customers) {
+      if (!canAccessCustomer(user, customer)) continue;
+      const msgs = store.whatsappMessages
+        .filter((m) => m.customerId === customer.id && String(m.content || "").trim())
+        .sort((a, b) => Date.parse(a.createdAt || "") - Date.parse(b.createdAt || ""));
+      const lastInbound = [...msgs].reverse().find((m) => m.direction === "inbound");
+      if (!lastInbound) continue;
+      const lastOutbound = [...msgs].reverse().find((m) => m.direction === "outbound");
+      if (lastOutbound && Date.parse(lastOutbound.createdAt || "") > Date.parse(lastInbound.createdAt || "")) continue;
+      const ageMs = Date.now() - Date.parse(lastInbound.createdAt || "");
+      if (!Number.isFinite(ageMs) || ageMs > 6 * 60 * 60 * 1000) continue;
+      pending.push({
+        customerId: customer.id,
+        customerName: customer.company || customer.contact || customer.whatsapp || customer.id,
+        country: customer.country || "",
+        inboundText: String(lastInbound.contentTranslated || lastInbound.content || "").slice(0, 160),
+        inboundAt: lastInbound.createdAt || "",
+        waitSeconds: Math.max(0, Math.round(settings.delaySeconds - ageMs / 1000))
+      });
+      if (pending.length >= 30) break;
+    }
+    pending.sort((a, b) => b.waitSeconds - a.waitSeconds);
+
+    const stats = {
+      todaySent: entries.filter((e) => e.status === "sent" && String(e.at).slice(0, 10) === today).length,
+      todayDraft: entries.filter((e) => e.status === "draft").length,
+      todaySkipped: entries.filter((e) => e.status === "skipped" && String(e.at).slice(0, 10) === today).length,
+      todayStopped: entries.filter((e) => e.status === "stopped" && String(e.at).slice(0, 10) === today).length,
+      pendingCustomers: pending.length
+    };
+
+    res.json({
+      ok: true,
+      settings,
+      defaults: AUTO_REPLY_DEFAULTS,
+      intelligence,
+      channel,
+      stats,
+      entries,
+      pending
+    });
+  }));
+
+  app.put("/api/auto-reply/settings", requireAuth, asyncRoute(async (req, res) => {
+    const patch = settingsSchema.parse(req.body || {});
+    const settings = await saveAutoReplySettings(req.user!.id, patch);
+    res.json({ ok: true, settings });
+  }));
+
+  /** 手动跑一次巡检（界面「现在检查一遍」）：只处理当前账号名下的客户 */
+  app.post("/api/auto-reply/run", requireAuth, asyncRoute(async (req, res) => {
+    const user = req.user!;
+    const store = getStore();
+    const handled: string[] = [];
+    for (const customer of store.customers.filter((c) => canAccessCustomer(user, c)).slice(0, 40)) {
+      if (handled.length >= 5) break;
+      const entry = await evaluateCustomer(user, customer.id);
+      if (entry) handled.push(`${entry.customerName}：${entry.status}`);
+    }
+    res.json({ ok: true, handled, entries: await listAutoReplyEntries(user.id) });
+  }));
+
+  /** 对单个客户立刻试一次：draftOnly=true 时只出草稿不发送（默认就是只出草稿，防止误发） */
+  app.post("/api/auto-reply/customers/:customerId/try", requireAuth, asyncRoute(async (req, res) => {
+    const user = req.user!;
+    const customer = getStore().customers.find((c) => c.id === req.params.customerId);
+    if (!customer || !canAccessCustomer(user, customer)) {
+      res.status(404).json({ ok: false, message: "客户不存在或无权访问" });
+      return;
+    }
+    const body = z.object({ send: z.boolean().optional().default(false) }).parse(req.body || {});
+    const entry = await evaluateCustomer(user, customer.id, { manual: true, draftOnly: !body.send });
+    if (!entry) {
+      res.status(200).json({ ok: true, entry: null, message: "这条会话不需要回复，或模型不可用已停下（详见记录）" });
+      return;
+    }
+    res.json({ ok: true, entry });
+  }));
+
+  app.post("/api/auto-reply/entries/:id/send", requireAuth, asyncRoute(async (req, res) => {
+    const result = await sendAutoReplyDraft(req.user!, String(req.params.id || ""));
+    res.status(result.ok ? 200 : 409).json(result);
+  }));
+
+  app.post("/api/auto-reply/entries/:id/dismiss", requireAuth, asyncRoute(async (req, res) => {
+    const ok = await dismissAutoReplyDraft(req.user!, String(req.params.id || ""));
+    res.json({ ok });
+  }));
+
+  /** 供其它模块（如入站消息处理）复用的排期入口，不值得单开一条 REST */
+  app.post("/api/auto-reply/schedule/:customerId", requireAuth, asyncRoute(async (req, res) => {
+    scheduleAutoReply(req.user!, String(req.params.customerId || ""));
+    res.json({ ok: true });
+  }));
+}

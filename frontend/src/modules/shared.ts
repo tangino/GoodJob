@@ -309,6 +309,7 @@ export const viewLabels: Record<string, string> = {
   "customer-pool": "客户公池",
   whatsapp: "即刻沟通",
   "bot-workforce": "Bot 军团",
+  "auto-reply": "自动回复",
   "outreach-journey": "发信明细",
   "outreach-customer-journey": "开发信过程",
   "customer-detail": "客户全景",

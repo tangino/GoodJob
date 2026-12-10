@@ -49,6 +49,8 @@ import { registerSocialRoutes } from "./routes/social.js";
 import { registerDouyinRoutes } from "./routes/douyin.js";
 import { registerCrmCapabilityHub } from "./capabilities/crm-capability-hub.js";
 import { registerBotWorkforceRoutes } from "./routes/bots.js";
+import { registerAutoReplyRoutes } from "./routes/auto-reply.js";
+import { startAutoReplyWorker } from "./auto-reply-service.js";
 
 registerCommunicationRoutes(app);
 registerProspectListRoutes(app);
@@ -88,6 +90,8 @@ registerReportsRoutes(app);
 // 独立 CRM 能力开放中心：自动自省所有 CRM 路由并开放，与 Bot 完全解耦
 registerCrmCapabilityHub(app);
 registerBotWorkforceRoutes(app);
+// 自动回复 Bot：客户来消息且业务员没接时替先回一条（模型不通就停，绝不发模板）
+registerAutoReplyRoutes(app);
 
 registerSwagger(app);
 
@@ -128,6 +132,8 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 if (process.env.NODE_ENV !== "test") {
   void startServer();
+  // 兜底巡检：进程重启 / 扫码重连丢了定时器时，65 秒内把漏掉的会话补上
+  startAutoReplyWorker();
 }
 
 export {

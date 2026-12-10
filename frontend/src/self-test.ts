@@ -2668,13 +2668,14 @@ assert.match(
 
   // 2) 视图 id 全局唯一，且数量一个不少（视图靠 id 寻址，重名会让 activateNavView 打错页）
   // 2026-12：独立的 whatsapp-official 视图已合并进 whatsapp 主视图（对应模块与样式同步删除），
-  // 因此基准从 80 降到 79；其后新增 30-bots（Bot 军团）视图，基准回到 80。
+  // 因此基准从 80 降到 79；其后新增 30-bots（Bot 军团）视图，基准回到 80；
+  // 再新增 31-auto-reply（自动回复 Bot）视图，基准 81。
   // 后续再增删视图，请同步改这里的常量。
   const assembled = readIndexHtml(indexHtmlUrl.pathname);
   assert.ok(!/<!--\s*@include/.test(assembled), "装配产物里不能残留未展开的 @include");
   const viewIds = [...assembled.matchAll(/<(?:div|section)\s+class="view[^"]*"[^>]*id="([^"]+)"/g)].map((m) => m[1]);
   assert.equal(new Set(viewIds).size, viewIds.length, `视图 id 不能重复：${viewIds.filter((id, i) => viewIds.indexOf(id) !== i).join(",")}`);
-  assert.equal(viewIds.length, 80, `视图数量应为 80，实际 ${viewIds.length}`);
+  assert.equal(viewIds.length, 81, `视图数量应为 81，实际 ${viewIds.length}`);
 
   // 3) 职责边界：弹窗只许住 modals/，视图文件里不许出现 modal-backdrop
   for (const rel of includes) {
